@@ -17,6 +17,22 @@ Myloasm is a *de novo* metagenome assembler for long-read sequencing data. It ta
 
 See the [documentation](https://myloasm-docs.github.io/) for more information. 
 
+### Building from source with conda
+
+`conda/install.sh` creates a conda environment with the build tools (from conda-forge) and
+installs `myloasm` into it:
+
+```sh
+git clone --recursive https://github.com/bluenote-1577/myloasm && cd myloasm
+conda/install.sh            # CPU build, environment "myloasm"
+conda/install.sh --gpu      # adds --gpu-polish (NVIDIA GPU), environment "myloasm-gpu"
+conda activate myloasm      # or myloasm-gpu
+```
+
+The GPU build also fetches and compiles NVIDIA GenomeWorks' cudapoa inside the environment;
+it needs an NVIDIA driver for CUDA 12.6 or newer. See [gpu/README.md](gpu/README.md).
+The environments are described in [conda/](conda/) if you prefer to set them up by hand.
+
 ### Citation
 
 Jim Shaw, Maximillian Marin, and Heng Li. [High-resolution metagenome assembly for modern long reads with myloasm](https://www.nature.com/articles/s41587-026-03053-z). Nature Biotechnology (2026).

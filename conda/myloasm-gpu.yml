@@ -1,0 +1,21 @@
+# Build environment for myloasm with GPU polishing (--gpu-polish, NVIDIA only).
+# Also needs GenomeWorks cudapoa built inside it: use conda/install.sh --gpu.
+# Needs an NVIDIA driver supporting CUDA 12.6 or newer on the machine (not installed by conda).
+name: myloasm-gpu
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - rust>=1.85
+  # CUDA 12.6 toolkit pieces GenomeWorks needs; GCC 13 is the newest host compiler it accepts
+  - cuda-version=12.6
+  - cuda-nvcc
+  - cuda-cudart-dev
+  - cuda-cccl
+  - gcc_linux-64=13
+  - gxx_linux-64=13
+  # GenomeWorks uses CMake's old FindCUDA module, removed in CMake 3.27
+  - cmake>=3.18,<3.27
+  - make
+  - zlib
+  - git

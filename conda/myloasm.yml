@@ -1,0 +1,17 @@
+# Build environment for myloasm (CPU only).
+# Use conda/install.sh, or by hand:
+#   conda env create -f conda/myloasm.yml
+#   conda activate myloasm
+#   cargo install --path . --root "$CONDA_PREFIX" --locked
+name: myloasm
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - rust>=1.85
+  - c-compiler
+  - cxx-compiler
+  - cmake
+  - make
+  - zlib
+  - git

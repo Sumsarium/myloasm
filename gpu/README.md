@@ -9,6 +9,12 @@ the CPU-only build.
 
 ## Build
 
+The easy way is `conda/install.sh --gpu` from the repository root. It creates a conda environment
+"myloasm-gpu" (CUDA 12.6, GCC 13, CMake 3.26, Rust; see `conda/myloasm-gpu.yml`), clones and
+builds GenomeWorks cudapoa for the GPUs `nvidia-smi` reports (override with `--cuda-arch`),
+builds the shim, and installs `myloasm` with `--features gpu` into the environment. Only the
+NVIDIA driver has to come from the system. The steps below are what it does, for building by hand.
+
 GenomeWorks has not been released since 2021, but its cudapoa module builds unchanged with
 current toolchains. Tested on an RTX 3060 Ti (driver CUDA 13.2) with:
 
