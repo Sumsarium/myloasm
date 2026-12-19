@@ -1,11 +1,11 @@
 use crate::cli::Cli;
+use crate::count_table::SplitKmerCountTable;
 use crate::constants::{MIN_SPLIT_KMER_COUNT_PER_STRAND, MIN_SPLIT_KMER_COUNT_TOTAL};
 use crate::seeding;
 use crate::utils::*;
 use crossbeam_channel::bounded;
 use fastbloom::BloomFilter;
 use fxhash::FxBuildHasher;
-use fxhash::FxHashMap;
 use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
@@ -31,6 +31,11 @@ pub fn split_kmer_passes_count_thresholds(counts: [u32; 2]) -> bool {
 /// thresholds as `(canonical k-mer, [reverse count, forward count])`. `--kmc` does
 /// the same through `kmc::split_kmers_via_disk_count`.
 pub fn read_to_split_kmers(k: usize, threads: usize, args: &Cli) -> Vec<(u64, [u32; 2])> {
+    // The count table packs k-mers into 46 bits.
+    if 2 * k as u64 > 64 - crate::count_table::MAX_KMER.leading_zeros() as u64 {
+        log::error!("K-mer size {} is too large; it must be at most 23.", k);
+        std::process::exit(1);
+    }
     let start = std::time::Instant::now();
     let bf_vec_maps = first_iteration(k, threads, args);
     log::info!(
@@ -52,16 +57,32 @@ pub fn read_to_split_kmers(k: usize, threads: usize, args: &Cli) -> Vec<(u64, [u
         "Memory usage after second round of k-mer counting processing",
     );
 
-    let mut vectorized_map = vec![];
+    log::debug!(
+        "Split k-mer count tables: {:.2} GB of slots for {} k-mers",
+        vec_maps.iter().map(|m| m.slot_bytes()).sum::<usize>() as f64 / 1e9,
+        map_size_raw
+    );
+
+    // Size the output exactly, then free each table's slots as they are copied out, so the
+    // tables and the (16 bytes per k-mer) output are never both fully allocated.
+    let mut map_size_retain = 0;
+    for map in vec_maps.iter() {
+        map.for_each(|_, counts| {
+            if split_kmer_passes_count_thresholds(counts) {
+                map_size_retain += 1;
+            }
+        });
+    }
+    let mut vectorized_map = Vec::with_capacity(map_size_retain);
     for map in vec_maps.into_iter() {
-        for (kmer, counts) in map.into_iter() {
+        map.drain(|kmer, counts| {
             if split_kmer_passes_count_thresholds(counts) {
                 vectorized_map.push((kmer, counts));
             }
-        }
+        });
     }
 
-    let map_size_retain = vectorized_map.len();
+    debug_assert_eq!(map_size_retain, vectorized_map.len());
     log::info!(
         "Removed {} kmers with counts < 1 in both strands and <= 3 multiplicity.",
         map_size_raw - map_size_retain
@@ -119,7 +140,7 @@ fn estimate_bf_size(args: &Cli) -> f64 {
     return bf_size;
 }
 
-fn first_iteration(k: usize, threads: usize, args: &Cli) -> Vec<FxHashMap<u64, [u32; 2]>> {
+fn first_iteration(k: usize, threads: usize, args: &Cli) -> Vec<SplitKmerCountTable> {
     //Topology is
     //      A-SEND: tx_head, , B-REC: rx_head1, rx_head2...
     // |   |  ...
@@ -137,7 +158,8 @@ fn first_iteration(k: usize, threads: usize, args: &Cli) -> Vec<FxHashMap<u64, [
     }
 
     let aggressive_bloom = args.aggressive_bloom;
-    let mut bf_vec_maps: Vec<FxHashMap<u64, [u32; 2]>> = vec![FxHashMap::default(); hm_size];
+    let mut bf_vec_maps: Vec<SplitKmerCountTable> =
+        (0..hm_size).map(|_| SplitKmerCountTable::new()).collect();
     if bf_size > 0. {
         let num_b = threads / 10 + 1;
         let counter = Arc::new(Mutex::new(0));
@@ -258,7 +280,7 @@ fn first_iteration(k: usize, threads: usize, args: &Cli) -> Vec<FxHashMap<u64, [
                 )
                 .hasher(FxBuildHasher::default())
                 .expected_items((bf_size * 4. * 1_000_000_000. / 10. / threads as f64) as usize);
-                let mut map: FxHashMap<u64, [u32; 2]> = FxHashMap::default();
+                let mut map = SplitKmerCountTable::new();
                 loop {
                     match rx.recv() {
                         Ok(msg) => {
@@ -274,11 +296,11 @@ fn first_iteration(k: usize, threads: usize, args: &Cli) -> Vec<FxHashMap<u64, [
                                         filter_noncanonical.contains(&kmer);
                                     if aggressive_bloom {
                                         if already_present_noncanon && already_present_canon {
-                                            map.insert(kmer, [0, 0]);
+                                            map.insert_zero(kmer);
                                         }
                                     } else {
                                         if already_present_noncanon {
-                                            map.insert(kmer, [0, 0]);
+                                            map.insert_zero(kmer);
                                         }
                                     }
                                 } else {
@@ -288,11 +310,11 @@ fn first_iteration(k: usize, threads: usize, args: &Cli) -> Vec<FxHashMap<u64, [
                                         filter_canonical.contains(&kmer_canon);
                                     if aggressive_bloom {
                                         if already_present_noncanon && already_present_canon {
-                                            map.insert(kmer, [0, 0]);
+                                            map.insert_zero(kmer);
                                         }
                                     } else {
                                         if already_present_canon {
-                                            map.insert(kmer, [0, 0]);
+                                            map.insert_zero(kmer);
                                         }
                                     }
                                 }
@@ -305,14 +327,12 @@ fn first_iteration(k: usize, threads: usize, args: &Cli) -> Vec<FxHashMap<u64, [
                     }
                 }
 
-                map.shrink_to_fit();
                 map
             }));
         }
 
         for (map_ind, handle) in handles.into_iter().enumerate() {
             bf_vec_maps[map_ind] = handle.join().unwrap();
-            bf_vec_maps[map_ind].shrink_to_fit();
         }
 
         let read_lengths = Arc::try_unwrap(read_lengths).unwrap().into_inner().unwrap();
@@ -333,11 +353,11 @@ fn second_iteration(
     k: usize,
     threads: usize,
     args: &Cli,
-    bf_vec_maps: Vec<FxHashMap<u64, [u32; 2]>>,
-) -> Vec<FxHashMap<u64, [u32; 2]>> {
+    bf_vec_maps: Vec<SplitKmerCountTable>,
+) -> Vec<SplitKmerCountTable> {
     let bf_size = args.bloom_filter_size;
     let mask = !(1 << 63);
-    let mut vec_maps: Vec<FxHashMap<u64, [u32; 2]>> = vec![FxHashMap::default(); threads];
+    let mut vec_maps: Vec<SplitKmerCountTable> = Vec::with_capacity(threads);
 
     let num_b = threads / 10 + 1;
     let counter = Arc::new(Mutex::new(0));
@@ -440,16 +460,13 @@ fn second_iteration(
                             for kmer_and_canon in vec_and_canon.into_iter() {
                                 let kmer = kmer_and_canon & mask;
                                 let canon = kmer_and_canon >> 63;
-                                if let Some(val) = my_map.get_mut(&kmer) {
-                                    val[canon as usize] += 1;
-                                }
+                                my_map.increment_if_present(kmer, canon as usize);
                             }
                         } else {
                             for kmer_and_canon in vec_and_canon.into_iter() {
                                 let kmer = kmer_and_canon & mask;
                                 let canon = kmer_and_canon >> 63;
-                                let val = my_map.entry(kmer).or_insert([0, 0]);
-                                val[canon as usize] += 1
+                                my_map.increment(kmer, canon as usize);
                             }
                         }
                     }
@@ -459,13 +476,12 @@ fn second_iteration(
                     }
                 }
             }
-            my_map.shrink_to_fit();
             my_map
         }));
     }
 
-    for (i, handle) in handles.into_iter().enumerate() {
-        vec_maps[i] = handle.join().unwrap();
+    for handle in handles.into_iter() {
+        vec_maps.push(handle.join().unwrap());
     }
 
     return vec_maps;

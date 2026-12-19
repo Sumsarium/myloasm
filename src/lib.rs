@@ -1,5 +1,6 @@
 pub mod cli;
 pub mod constants;
+pub mod count_table;
 pub mod gpu_poa;
 pub mod graph;
 pub mod kmc;

@@ -293,8 +293,42 @@ pub fn split_kmer(kmer: u64, k: usize) -> (u64, u8) {
 // Note the counts seen here are already post-filtering: k-mers with total count <= 2 or
 // with single-strand support only were dropped during counting, so the low-count error
 // tail is NOT represented. Bins start wherever the surviving data starts.
-fn write_kmer_count_histogram(sorted_counts: &[u32], high_freq_thresh: u32, args: &Cli) {
-    let n_total = sorted_counts.len();
+/// Distinct total counts of the k-mer table with how many k-mers have each, sorted by count.
+/// Replaces a sorted list of every k-mer's count (4 bytes per k-mer) for the quantile and the
+/// histogram; both come out exactly as before.
+struct CountFrequencies {
+    sorted: Vec<(u32, u64)>,
+    n_total: usize,
+}
+
+impl CountFrequencies {
+    fn new(counts: impl Iterator<Item = u32>) -> Self {
+        let mut freq: FxHashMap<u32, u64> = FxHashMap::default();
+        let mut n_total = 0usize;
+        for c in counts {
+            *freq.entry(c).or_insert(0) += 1;
+            n_total += 1;
+        }
+        let mut sorted: Vec<(u32, u64)> = freq.into_iter().collect();
+        sorted.sort_unstable();
+        CountFrequencies { sorted, n_total }
+    }
+
+    /// The count at `idx` in the ascending list of all k-mers' counts.
+    fn nth(&self, idx: usize) -> u32 {
+        let mut seen = 0u64;
+        for &(c, f) in self.sorted.iter() {
+            seen += f;
+            if seen > idx as u64 {
+                return c;
+            }
+        }
+        panic!("index {} out of range for {} counts", idx, self.n_total);
+    }
+}
+
+fn write_kmer_count_histogram(freqs: &CountFrequencies, high_freq_thresh: u32, args: &Cli) {
+    let n_total = freqs.n_total;
     if n_total == 0 {
         return;
     }
@@ -307,7 +341,8 @@ fn write_kmer_count_histogram(sorted_counts: &[u32], high_freq_thresh: u32, args
     let path = out_dir.join("kmer_count_histogram.tsv");
 
     // Exact bins for small counts, doubling bins above that.
-    let max_count = *sorted_counts.last().unwrap() as u64;
+    let min_count = freqs.sorted[0].0;
+    let max_count = freqs.sorted.last().unwrap().0 as u64;
     let mut edges: Vec<u64> = (1..100).collect();
     let mut edge = 100u64;
     while edge <= max_count {
@@ -318,21 +353,27 @@ fn write_kmer_count_histogram(sorted_counts: &[u32], high_freq_thresh: u32, args
 
     // The quantile before the .max(100) floor is applied, so it is visible whether the
     // floor or the quantile actually governed the cutoff.
-    let quantile_thresh =
-        sorted_counts[n_total - (n_total / args.high_freq_kmer_threshold) - 1];
+    let quantile_thresh = freqs.nth(n_total - (n_total / args.high_freq_kmer_threshold) - 1);
     // Masking uses a strict >, so ties at the threshold survive.
-    let n_masked = n_total - sorted_counts.partition_point(|&c| c <= high_freq_thresh);
-    let total_occ: u64 = sorted_counts.iter().map(|&c| c as u64).sum();
-    let masked_occ: u64 = sorted_counts[n_total - n_masked..]
+    let n_masked: u64 = freqs
+        .sorted
         .iter()
-        .map(|&c| c as u64)
+        .filter(|&&(c, _)| c > high_freq_thresh)
+        .map(|&(_, f)| f)
+        .sum();
+    let total_occ: u64 = freqs.sorted.iter().map(|&(c, f)| c as u64 * f).sum();
+    let masked_occ: u64 = freqs
+        .sorted
+        .iter()
+        .filter(|&&(c, _)| c > high_freq_thresh)
+        .map(|&(c, f)| c as u64 * f)
         .sum();
 
     match File::create(&path) {
         Ok(f) => {
             let mut w = BufWriter::new(f);
             let _ = writeln!(w, "# n_distinct_kmers\t{}", n_total);
-            let _ = writeln!(w, "# min_count\t{}", sorted_counts[0]);
+            let _ = writeln!(w, "# min_count\t{}", min_count);
             let _ = writeln!(w, "# max_count\t{}", max_count);
             let _ = writeln!(
                 w,
@@ -361,9 +402,10 @@ fn write_kmer_count_histogram(sorted_counts: &[u32], high_freq_thresh: u32, args
                 let hi = edges[bin + 1] - 1;
                 let mut n = 0usize;
                 let mut occurrences = 0u64;
-                while idx < n_total && (sorted_counts[idx] as u64) <= hi {
-                    n += 1;
-                    occurrences += sorted_counts[idx] as u64;
+                while idx < freqs.sorted.len() && (freqs.sorted[idx].0 as u64) <= hi {
+                    let (c, f) = freqs.sorted[idx];
+                    n += f as usize;
+                    occurrences += c as u64 * f;
                     idx += 1;
                 }
                 if n == 0 {
@@ -398,7 +440,6 @@ pub fn get_snpmers_inplace_sort(
         "Number of k-mers passing thresholds: {}",
         big_kmer_map.len()
     );
-    let mut kmer_counts = vec![];
     let high_freq_kmers = Arc::new(Mutex::new(HashSet::default()));
     let paths_to_files = args
         .input_files
@@ -406,23 +447,18 @@ pub fn get_snpmers_inplace_sort(
         .map(|x| std::fs::canonicalize(Path::new(x).to_path_buf()).unwrap())
         .collect::<Vec<_>>();
 
-    for pair in big_kmer_map.iter() {
-        let counts = pair.1;
-        kmer_counts.push(counts[0] + counts[1]);
-    }
-
-    kmer_counts.par_sort_unstable();
-    if kmer_counts.len() == 0 {
+    let count_freqs = CountFrequencies::new(big_kmer_map.iter().map(|p| p.1[0] + p.1[1]));
+    if count_freqs.n_total == 0 {
         log::error!("No k-mers found. Exiting.");
         std::process::exit(1);
     }
 
-    let high_freq_thresh = kmer_counts
-        [kmer_counts.len() - (kmer_counts.len() / args.high_freq_kmer_threshold) - 1]
+    let high_freq_thresh = count_freqs
+        .nth(count_freqs.n_total - (count_freqs.n_total / args.high_freq_kmer_threshold) - 1)
         .max(100);
     log::debug!("High frequency k-mer threshold: {}", high_freq_thresh);
-    write_kmer_count_histogram(&kmer_counts, high_freq_thresh, args);
-    drop(kmer_counts);
+    write_kmer_count_histogram(&count_freqs, high_freq_thresh, args);
+    drop(count_freqs);
 
     log::info!("Finding snpmers...");
     //big_kmer_map.par_sort_unstable_by_key(|x| retrieve_masked_kmer(x.0, k));
