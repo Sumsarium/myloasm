@@ -346,6 +346,22 @@ pub fn align_seq_to_ref_slice(
     gaps: &Gaps,
     xdrop: Option<i32>,
 ) -> Vec<OpLen> {
+    // Fast path: a global alignment of two identical A/C/G/T strings is a single match
+    // run, which is the unique optimum and exactly what block-aligner returns after the
+    // Eq/X -> M conversion below. With >97% accurate reads most short gaps between chain
+    // anchors are identical, so this skips allocating and running a DP for them.
+    if xdrop.is_none()
+        && !query_sliced.is_empty()
+        && query_sliced == reference_sliced
+        && query_sliced
+            .iter()
+            .all(|&b| matches!(b, b'A' | b'C' | b'G' | b'T'))
+    {
+        return vec![OpLen {
+            op: Operation::M,
+            len: query_sliced.len(),
+        }];
+    }
     let mut cigar;
     let bs = 16;
     if xdrop.is_some() {
