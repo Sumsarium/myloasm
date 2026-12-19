@@ -1429,36 +1429,28 @@ pub fn remove_contained_reads_twin(
         let ref_batch_set: FxHashSet<usize> = ref_batch.iter().copied().collect();
 
         // Build inverted index for this batch only
-        let mut inverted_index_hashmap = twin_reads
-            .iter()
-            .enumerate()
-            .filter(|x| {
-                ref_batch_set.contains(&x.0)
-                    && (x.1.est_id.is_none() || x.1.est_id.unwrap() > args.quality_value_cutoff)
+        let eligible: Vec<usize> = (0..twin_reads.len())
+            .filter(|&i| {
+                ref_batch_set.contains(&i)
+                    && (twin_reads[i].est_id.is_none()
+                        || twin_reads[i].est_id.unwrap() > args.quality_value_cutoff)
             })
-            .fold(FxHashMap::default(), |mut acc, (i, x)| {
-                for y in x.minimizer_kmers().iter() {
-                    if hash64(y) % args.contain_subsample_rate as u64 != 0 {
-                        continue;
-                    }
-                    acc.entry(*y)
-                        .or_insert(FxHashSet::default())
-                        .insert(i as u32);
-                }
-                acc
-            });
+            .collect();
+        let mut inverted_index_hashmap = ShardedKmerIndex::build(
+            &eligible,
+            twin_reads,
+            args.contain_subsample_rate as u64,
+            rayon::current_num_threads(),
+        );
 
         if inverted_index_hashmap.len() < 5 {
             continue;
         }
 
-        let mut kmer_to_count = inverted_index_hashmap
-            .iter()
-            .map(|(_, v)| v.len())
-            .collect::<Vec<_>>();
+        let mut kmer_to_count = inverted_index_hashmap.value_lens();
         kmer_to_count.sort_by(|a, b| b.cmp(&a));
         let threshold = kmer_to_count[(kmer_to_count.len() / 100_000).max(1)];
-        inverted_index_hashmap.retain(|_, v| v.len() < threshold);
+        inverted_index_hashmap.retain_smaller_than(threshold);
 
         log::debug!(
             "Batch {}/{}: {} kmer indices, threshold {}. Index built in {:?}",
@@ -1526,10 +1518,88 @@ pub fn remove_contained_reads_twin(
     return final_outer_reads;
 }
 
+/// Inverted index (subsampled minimizer k-mer -> reads containing it) split into shards by
+/// k-mer hash so that it can be built on all threads.
+///
+/// Each shard visits reads in ascending index order and inserts read indices exactly as the
+/// former single-threaded fold did, so every per-k-mer `FxHashSet` sees the same insertion
+/// sequence and iterates in the same order. That keeps downstream candidate ordering, and
+/// therefore the assembly, unchanged.
+pub struct ShardedKmerIndex {
+    shards: Vec<FxHashMap<Kmer48, FxHashSet<u32>>>,
+}
+
+impl ShardedKmerIndex {
+    #[inline]
+    fn shard_of(kmer: &Kmer48, num_shards: usize) -> usize {
+        ((hash64(kmer) >> 40) as usize) % num_shards
+    }
+
+    pub fn build(
+        sorted_read_indices: &[usize],
+        twin_reads: &[TwinRead],
+        subsample_rate: u64,
+        num_shards: usize,
+    ) -> Self {
+        let num_shards = num_shards.max(1);
+        // Decode (expensive) in parallel; keep only the subsampled k-mers.
+        let per_read: Vec<Vec<Kmer48>> = sorted_read_indices
+            .par_iter()
+            .map(|&i| {
+                twin_reads[i]
+                    .minimizer_kmers()
+                    .into_iter()
+                    .filter(|y| hash64(y) % subsample_rate == 0)
+                    .collect()
+            })
+            .collect();
+        let shards = (0..num_shards)
+            .into_par_iter()
+            .map(|shard| {
+                let mut acc: FxHashMap<Kmer48, FxHashSet<u32>> = FxHashMap::default();
+                for (&i, kmers) in sorted_read_indices.iter().zip(per_read.iter()) {
+                    for y in kmers.iter() {
+                        if Self::shard_of(y, num_shards) != shard {
+                            continue;
+                        }
+                        acc.entry(*y)
+                            .or_insert(FxHashSet::default())
+                            .insert(i as u32);
+                    }
+                }
+                acc
+            })
+            .collect();
+        ShardedKmerIndex { shards }
+    }
+
+    #[inline]
+    pub fn get(&self, kmer: &Kmer48) -> Option<&FxHashSet<u32>> {
+        self.shards[Self::shard_of(kmer, self.shards.len())].get(kmer)
+    }
+
+    pub fn len(&self) -> usize {
+        self.shards.iter().map(|s| s.len()).sum()
+    }
+
+    pub fn value_lens(&self) -> Vec<usize> {
+        self.shards
+            .iter()
+            .flat_map(|s| s.values().map(|v| v.len()))
+            .collect()
+    }
+
+    pub fn retain_smaller_than(&mut self, threshold: usize) {
+        self.shards
+            .par_iter_mut()
+            .for_each(|s| s.retain(|_, v| v.len() < threshold));
+    }
+}
+
 fn parallel_remove_contained<T>(
     range: Vec<usize>,
     twin_reads: &[TwinRead],
-    inverted_index_hashmap: &FxHashMap<Kmer48, FxHashSet<u32>>,
+    inverted_index_hashmap: &ShardedKmerIndex,
     bufwriter_dbg: &Mutex<T>,
     contained_reads: &Mutex<FxHashSet<usize>>,
     outer_reads: &Mutex<Vec<usize>>,
