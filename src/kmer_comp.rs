@@ -40,7 +40,7 @@ pub fn homopolymer_compression(seq: Vec<u8>) -> Vec<u8> {
 type TwinReadInput = (Vec<u8>, Option<Vec<u8>>, String);
 
 fn spawn_twin_read_workers(
-    rx: spmc::Receiver<TwinReadInput>,
+    rx: crossbeam_channel::Receiver<TwinReadInput>,
     num_threads: usize,
     k: usize,
     c: usize,
@@ -133,8 +133,11 @@ pub fn twin_reads_from_snpmers(kmer_info: &mut KmerGlobalInfo, args: &Cli) -> Ve
     // drained before the Huffman tables are built and atomically published; only
     // then may later reads be encoded. This is a real phase boundary rather than a
     // worker-scheduling-dependent counter.
-    let (prefix_tx, prefix_rx) = spmc::channel::<TwinReadInput>();
-    let (mut suffix_tx, suffix_rx) = spmc::channel::<TwinReadInput>();
+    // Bounded: the reader is much faster than the workers, and an unbounded queue ended up
+    // holding most of the input as raw sequence + quality strings (~2 bytes per base).
+    let queue_len = (args.threads * 16).max(64);
+    let (prefix_tx, prefix_rx) = crossbeam_channel::bounded::<TwinReadInput>(queue_len);
+    let (suffix_tx, suffix_rx) = crossbeam_channel::bounded::<TwinReadInput>(queue_len);
     let (phase_tx, phase_rx) = std::sync::mpsc::channel::<bool>();
     let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
     let input_handle = thread::spawn(move || {
