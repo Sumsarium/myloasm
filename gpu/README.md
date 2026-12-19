@@ -36,7 +36,8 @@ so they don't spin on CPU cores while waiting.
 
 - Consensus differs slightly from abPOA (linear vs affine gaps): ~89% of windows identical;
   k-mer QV against the true genomes 30.46 vs 30.49 and 36.57 vs 36.68 on two simulated sets.
-- Somewhat higher peak RAM, because several contig groups are in flight at once.
+- Higher peak RAM than CPU polishing: cudapoa's batches mirror part of the GPU workspace
+  (50% of free GPU memory) in host memory, ~1.3 GB on an 8 GB card.
 - With the pipeline in place, polishing is CPU-bound on a 12-thread machine (group sizes
   from 1k to 5k windows all gave the same time); a faster GPU would not help there.
 

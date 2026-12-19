@@ -48,7 +48,10 @@ const STREAMS: i32 = 4;
 impl GpuPoa {
     #[cfg(feature = "gpu")]
     pub fn new() -> Option<Self> {
-        let handle = unsafe { ffi::mylo_gpupoa_create(STREAMS, 1, 256, 8, -6, -8, 0.8) };
+        // Workspace: 50% of free GPU memory split over the streams. cudapoa mirrors part of it
+        // in host RAM, so this sets ~1.5 GB of RSS on an 8 GB card. 0.8 cost 0.55 GB more RAM
+        // for no speed gain with ~3k-window groups; 0.1 made polishing 2x slower.
+        let handle = unsafe { ffi::mylo_gpupoa_create(STREAMS, 1, 256, 8, -6, -8, 0.5) };
         if handle.is_null() {
             None
         } else {
