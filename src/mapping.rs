@@ -267,38 +267,65 @@ fn find_exact_matches_indexes(
     seq1: &[(u32, FlagKmer48)],
     seq2: &[(u32, FlagKmer48)],
 ) -> (Vec<Anchor>, usize) {
+    // Sort-merge join on the plain k-mer (no strand flag). This replaces a per-call
+    // FxHashMap<Kmer48, Vec<..>> over seq2, whose one-Vec-per-k-mer allocations dominated
+    // the cost when called once per read pair (containment, read-to-contig mapping).
     let mut max_mult = 0;
+    let mut a: Vec<(u64, u32)> = seq1
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, kmer))| (kmer.kmer().to_u64(), i as u32))
+        .collect();
+    let mut b: Vec<(u64, u32)> = seq2
+        .iter()
+        .enumerate()
+        .map(|(j, &(_, kmer))| (kmer.kmer().to_u64(), j as u32))
+        .collect();
+    a.sort_unstable();
+    b.sort_unstable();
+
     let mut matches = Vec::new();
-
-    // Index seq2: key = plain Kmer48 (no strand flag), value = (index, pos, is_rc).
-    let mut index_map: FxHashMap<Kmer48, Vec<(usize, u32, bool)>> = FxHashMap::default();
-    for (j, &(pos, kmer)) in seq2.iter().enumerate() {
-        index_map
-            .entry(kmer.kmer())
-            .or_insert_with(Vec::new)
-            .push((j, pos, kmer.strand()));
-    }
-
-    for (i, &(pos1, kmer)) in seq1.iter().enumerate() {
-        let s1 = kmer.strand() as u32;
-        if let Some(indices) = index_map.get(&kmer.kmer()) {
-            if indices.len() > max_mult {
-                max_mult = indices.len();
+    let (mut x, mut y) = (0usize, 0usize);
+    while x < a.len() && y < b.len() {
+        let ka = a[x].0;
+        let kb = b[y].0;
+        if ka < kb {
+            x += 1;
+        } else if ka > kb {
+            y += 1;
+        } else {
+            let mut x_end = x + 1;
+            while x_end < a.len() && a[x_end].0 == ka {
+                x_end += 1;
             }
-            for &(j, pos2, s2) in indices {
-                // rel_strand = 0 → same strand → forward chain (pos2 increases)
-                // rel_strand = 1 → opposite strands → reverse chain (pos2 decreases)
-                let rel_strand = s1 ^ (s2 as u32);
-                let anchor = Anchor {
-                    i: Some(i as u32),
-                    j: Some(j as u32),
-                    pos1: (rel_strand << 31) | pos1,
-                    pos2,
-                };
-                matches.push(anchor);
+            let mut y_end = y + 1;
+            while y_end < b.len() && b[y_end].0 == kb {
+                y_end += 1;
             }
+            // Number of seq2 occurrences of a k-mer that also occurs in seq1.
+            max_mult = max_mult.max(y_end - y);
+            for &(_, i) in &a[x..x_end] {
+                let (pos1, kmer1) = seq1[i as usize];
+                let s1 = kmer1.strand() as u32;
+                for &(_, j) in &b[y..y_end] {
+                    let (pos2, kmer2) = seq2[j as usize];
+                    // rel_strand = 0 → same strand → forward chain (pos2 increases)
+                    // rel_strand = 1 → opposite strands → reverse chain (pos2 decreases)
+                    let rel_strand = s1 ^ (kmer2.strand() as u32);
+                    matches.push(Anchor {
+                        i: Some(i),
+                        j: Some(j),
+                        pos1: (rel_strand << 31) | pos1,
+                        pos2,
+                    });
+                }
+            }
+            x = x_end;
+            y = y_end;
         }
     }
+    // Same order as the former hash-map version: by seq1 index, then seq2 index.
+    matches.sort_unstable_by_key(|m| (m.i, m.j));
 
     (matches, max_mult)
 }
