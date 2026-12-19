@@ -34,6 +34,10 @@ extern "C" void* mylo_gpupoa_create(int n_streams, int band_mode, int band_width
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) return nullptr;
     if (cudaSetDevice(0) != cudaSuccess) return nullptr;
+    // Sleep instead of spin while waiting on the GPU: polishing overlaps CPU work with GPU
+    // calls, and spinning host threads would take cores away from it. Fails harmlessly if
+    // a context already exists.
+    if (cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync) != cudaSuccess) cudaGetLastError();
     size_t free_mem = 0, total = 0;
     if (cudaMemGetInfo(&free_mem, &total) != cudaSuccess) return nullptr;
     n_streams = std::max(1, n_streams);

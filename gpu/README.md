@@ -25,13 +25,25 @@ Tested with CUDA 11.8, GCC 11, cmake < 3.27, on an RTX 3060 Ti (driver CUDA 13.2
 
 `PoaConsensusBuilder` polishing is split into `prepare_windows` (read filtering/ranking)
 and `finish_windows` (consensus, rescue, trimming). In GPU mode, contigs are grouped until
-~20k windows (or 1 Gbp of aligned read bases), all eligible windows of the group go to the
-GPU in one call (4 CUDA streams, static band 256, match 8 / mismatch -6 / gap -8), and the
-rest is finished on the CPU. cudapoa needs >~400 windows per batch to be efficient.
+~3k windows (or 250 Mbp of aligned read bases), and groups flow through a three-stage
+pipeline: prepare (CPU, calling thread) -> GPU consensus for all eligible windows of the
+group in one call (own thread; 4 CUDA streams, static band 256, match 8 / mismatch -6 /
+gap -8) -> finish and write (CPU, own thread). Bounded channels keep at most ~5 groups in
+flight and contigs are written in their usual order. GPU host threads use blocking sync
+so they don't spin on CPU cores while waiting.
 
 ## Known limitations
 
 - Consensus differs slightly from abPOA (linear vs affine gaps): ~89% of windows identical;
   k-mer QV against the true genomes 30.46 vs 30.49 and 36.57 vs 36.68 on two simulated sets.
-- Higher peak RAM while polishing, because several contigs' reads are held at once.
-- CPU work (read preparation, trimming) is not yet overlapped with the GPU calls.
+- Somewhat higher peak RAM, because several contig groups are in flight at once.
+- With the pipeline in place, polishing is CPU-bound on a 12-thread machine (group sizes
+  from 1k to 5k windows all gave the same time); a faster GPU would not help there.
+
+## Measured (simulated data, 12 threads, RTX 3060 Ti; median of 3 full runs)
+
+| | CPU (with the other speed fixes) | `--gpu-polish` |
+|---|---|---|
+| 224 Mbp, 22 genomes: total / polishing | 47.9 s / 14.8 s | 40.0 s / 6.8 s |
+| 185 Mbp, 160 replicons: total / polishing | 37.5 s / 15.2 s | 29.2 s / 6.8 s |
+| peak RSS (second dataset) | 2.39 GB | 2.87 GB |

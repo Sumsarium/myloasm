@@ -154,30 +154,33 @@ fn finalize_contig(
 }
 
 const POLISH_WINDOW_STEP: usize = 405;
-/// Target number of windows per GPU call (batches below ~400 windows run at half speed).
-const GPU_GROUP_WINDOWS: usize = 20_000;
-/// Upper bound on aligned read bases held at once when grouping contigs for the GPU.
-const GPU_GROUP_MAX_WEIGHT: u64 = 1_000_000_000;
+/// Target number of windows per GPU call. Big enough to keep the GPU efficient (batches
+/// under ~400 windows per stream run at half speed), small enough that the prepare/GPU/
+/// finish pipeline overlaps well: 1k-5k windows all gave the same polishing time on an
+/// RTX 3060 Ti with 12 CPU threads, 20k was 20-35% slower.
+const GPU_GROUP_WINDOWS: usize = 3_000;
+/// Upper bound on aligned read bases per contig group in GPU mode (unless a single contig
+/// is heavier). Up to ~5 groups are in flight in the pipeline.
+const GPU_GROUP_MAX_WEIGHT: u64 = 250_000_000;
 
-/// GPU variant of polishing a group of contigs: windows of all contigs in the group are
-/// prepared on the CPU, eligible ones go to the GPU in one call, the rest (and any the GPU
-/// fails on) are computed on the CPU exactly as without the GPU.
-fn polish_group_gpu(
-    group: &[&UnitigNode],
-    final_graph: &UnitigGraph,
-    twin_reads: &[TwinRead],
-    args: &Cli,
-    gpu: &GpuPoa,
-) -> Vec<Option<(String, Vec<u8>)>> {
-    let mut prepared: Vec<Option<(PoaConsensusBuilder, Vec<PreparedWindow>)>> = group
+type PreparedGroup = Vec<Option<(PoaConsensusBuilder, Vec<PreparedWindow>)>>;
+type GroupGpuResults = Vec<Vec<Option<Vec<u8>>>>;
+
+/// GPU pipeline stage 1 (CPU): collect reads and prepare every window of a contig group.
+fn prepare_group(group: &[&UnitigNode], twin_reads: &[TwinRead], args: &Cli) -> PreparedGroup {
+    group
         .par_iter()
         .map(|contig| {
             let mut builder = fill_builder(contig, twin_reads, args)?;
             let windows = builder.prepare_windows();
             Some((builder, windows))
         })
-        .collect();
+        .collect()
+}
 
+/// GPU pipeline stage 2 (GPU): consensus for all GPU-eligible windows of a group, in one
+/// call. Returns per-contig, per-window results (`None` = compute on the CPU).
+fn gpu_consensus_for_group(prepared: &PreparedGroup, gpu: &GpuPoa) -> GroupGpuResults {
     let mut eligible: Vec<(usize, usize)> = vec![];
     for (c, p) in prepared.iter().enumerate() {
         if let Some((_, windows)) = p {
@@ -202,19 +205,28 @@ fn polish_group_gpu(
         refs.len() - n_ok,
         gpu_start.elapsed()
     );
-    drop(refs);
 
-    let mut per_contig: Vec<Vec<Option<Vec<u8>>>> = prepared
+    let mut per_contig: GroupGpuResults = prepared
         .iter()
         .map(|p| p.as_ref().map_or(vec![], |(_, w)| vec![None; w.len()]))
         .collect();
     for ((c, w), res) in eligible.into_iter().zip(gpu_results.into_iter()) {
         per_contig[c][w] = res;
     }
+    per_contig
+}
 
+/// GPU pipeline stage 3 (CPU): remaining consensus work, trimming and contig assembly.
+fn finish_group(
+    group: &[&UnitigNode],
+    mut prepared: PreparedGroup,
+    gpu_results: GroupGpuResults,
+    final_graph: &UnitigGraph,
+    args: &Cli,
+) -> Vec<Option<(String, Vec<u8>)>> {
     prepared
         .par_drain(..)
-        .zip(per_contig.into_par_iter())
+        .zip(gpu_results.into_par_iter())
         .zip(group.par_iter())
         .map(|((p, gpu_cons), contig)| {
             let (builder, windows) = p?;
@@ -224,11 +236,78 @@ fn polish_group_gpu(
         .collect()
 }
 
+/// Runs prepare (this thread), GPU (its own thread) and finish+write (its own thread) as a
+/// pipeline over contig groups, so CPU work on neighbouring groups overlaps the GPU calls.
+/// Bounded channels keep at most a few groups in flight; groups are written in order.
+fn polish_groups_gpu_pipelined(
+    passing: &[&UnitigNode],
+    groups: &[(usize, usize)],
+    final_graph: &UnitigGraph,
+    twin_reads: &[TwinRead],
+    args: &Cli,
+    gpu: &GpuPoa,
+    writer: &mut PolishedWriter,
+) {
+    let (to_gpu_tx, to_gpu_rx) = crossbeam_channel::bounded::<(usize, PreparedGroup)>(1);
+    let (to_fin_tx, to_fin_rx) =
+        crossbeam_channel::bounded::<(usize, PreparedGroup, GroupGpuResults)>(1);
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            for (g, prepared) in to_gpu_rx {
+                let results = gpu_consensus_for_group(&prepared, gpu);
+                if to_fin_tx.send((g, prepared, results)).is_err() {
+                    break;
+                }
+            }
+        });
+        let finisher = scope.spawn(move || {
+            for (g, prepared, results) in to_fin_rx {
+                let (s, e) = groups[g];
+                let out = finish_group(&passing[s..e], prepared, results, final_graph, args);
+                writer.write_results(out);
+            }
+        });
+        for (g, &(s, e)) in groups.iter().enumerate() {
+            let prepared = prepare_group(&passing[s..e], twin_reads, args);
+            if to_gpu_tx.send((g, prepared)).is_err() {
+                break;
+            }
+        }
+        drop(to_gpu_tx);
+        finisher.join().unwrap();
+    });
+}
+
+/// Writes polished contigs in order and logs progress at ~10% steps.
+struct PolishedWriter {
+    fasta_writer: BufWriter<File>,
+    total_count: usize,
+    reset_count: usize,
+    num_passing_nodes: usize,
+}
+
+impl PolishedWriter {
+    fn write_results(&mut self, results: Vec<Option<(String, Vec<u8>)>>) {
+        for (header, final_seq) in results.into_iter().flatten() {
+            //Output user logging info at 10% intervals
+            if self.reset_count == self.num_passing_nodes / 10 {
+                log::info!(
+                    "Polished {:.0}% of contigs...",
+                    (self.total_count as f64 / self.num_passing_nodes as f64) * 100.0
+                );
+                self.reset_count = 0;
+            }
+            write!(&mut self.fasta_writer, ">{}\n", header).unwrap();
+            self.fasta_writer.write_all(&final_seq).unwrap();
+            self.fasta_writer.write_all(b"\n").unwrap();
+            self.total_count += 1;
+            self.reset_count += 1;
+        }
+    }
+}
+
 pub fn polish_assembly(final_graph: UnitigGraph, twin_reads: Vec<TwinRead>, args: &Cli) {
     let fasta_out_path = Path::new(args.output_dir.as_str()).join(POLISHED_CONTIGS_NAME);
-    let mut fasta_writer = BufWriter::new(File::create(fasta_out_path).unwrap());
-    let mut total_count = 0;
-    let mut reset_count = 0;
 
     // Same order as before (BTreeMap order), so the output file is unchanged.
     let passing: Vec<&UnitigNode> = final_graph
@@ -251,7 +330,8 @@ pub fn polish_assembly(final_graph: UnitigGraph, twin_reads: Vec<TwinRead>, args
             Some(g) => {
                 log::info!("GPU polishing enabled (cudapoa).");
                 // The GPU needs thousands of windows per call to be efficient, so allow
-                // larger contig groups (bounded by GPU_GROUP_MAX_WEIGHT aligned bases).
+                // larger contig groups (bounded by GPU_GROUP_MAX_WEIGHT aligned bases and
+                // GPU_GROUP_WINDOWS windows).
                 cap = cap.max(GPU_GROUP_MAX_WEIGHT);
                 Some(g)
             }
@@ -268,6 +348,7 @@ pub fn polish_assembly(final_graph: UnitigGraph, twin_reads: Vec<TwinRead>, args
         .map(|c| c.base_seq().len() / POLISH_WINDOW_STEP + 1)
         .collect();
 
+    let mut groups: Vec<(usize, usize)> = vec![];
     let mut start = 0;
     while start < passing.len() {
         let mut end = start;
@@ -282,32 +363,34 @@ pub fn polish_assembly(final_graph: UnitigGraph, twin_reads: Vec<TwinRead>, args
             group_windows += window_counts[end];
             end += 1;
         }
+        groups.push((start, end));
+        start = end;
+    }
 
-        let results: Vec<Option<(String, Vec<u8>)>> = if let Some(gpu) = gpu.as_ref() {
-            polish_group_gpu(&passing[start..end], &final_graph, &twin_reads, args, gpu)
-        } else {
-            passing[start..end]
+    let mut writer = PolishedWriter {
+        fasta_writer: BufWriter::new(File::create(fasta_out_path).unwrap()),
+        total_count: 0,
+        reset_count: 0,
+        num_passing_nodes,
+    };
+    if let Some(gpu) = gpu.as_ref() {
+        polish_groups_gpu_pipelined(
+            &passing,
+            &groups,
+            &final_graph,
+            &twin_reads,
+            args,
+            gpu,
+            &mut writer,
+        );
+    } else {
+        for &(s, e) in groups.iter() {
+            let results: Vec<Option<(String, Vec<u8>)>> = passing[s..e]
                 .par_iter()
                 .map(|contig| polish_contig(contig, &final_graph, &twin_reads, args))
-                .collect()
-        };
-
-        for (header, final_seq) in results.into_iter().flatten() {
-            //Output user logging info at 10% intervals
-            if reset_count == num_passing_nodes / 10 {
-                log::info!(
-                    "Polished {:.0}% of contigs...",
-                    (total_count as f64 / num_passing_nodes as f64) * 100.0
-                );
-                reset_count = 0;
-            }
-            write!(&mut fasta_writer, ">{}\n", header).unwrap();
-            fasta_writer.write_all(&final_seq).unwrap();
-            fasta_writer.write_all(b"\n").unwrap();
-            total_count += 1;
-            reset_count += 1;
+                .collect();
+            writer.write_results(results);
         }
-        start = end;
     }
 }
 
