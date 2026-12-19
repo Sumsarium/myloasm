@@ -78,13 +78,13 @@ pub fn read_to_split_kmers(k: usize, threads: usize, args: &Cli) -> Vec<(u64, [u
     return vectorized_map;
 }
 
+const BLOOM_MIN_GBYTES: f64 = 0.25;
+
 fn estimate_bf_size(args: &Cli) -> f64 {
     let mut est_bases = 0.;
-    let mut is_gzipped = false;
     for fq_file in args.input_files.iter() {
-        if fq_file.contains(".gz") || fq_file.contains(".gzip") || fq_file.contains(".bz") {
-            is_gzipped = true;
-        }
+        let is_gzipped =
+            fq_file.contains(".gz") || fq_file.contains(".gzip") || fq_file.contains(".bz");
 
         // Fail if file can not be read
         if Path::new(fq_file).metadata().is_err() {
@@ -101,14 +101,21 @@ fn estimate_bf_size(args: &Cli) -> f64 {
             fq_file,
             metadata.len() as f64 / 1_000_000_000.
         );
-        est_bases += metadata.len() as f64 / 1_000_000_000.;
+        // Convert each file's size to bases on its own: applying the factor to the running
+        // total compounded it over files (10 gzipped files gave an 11x overestimate).
+        let file_gbytes = metadata.len() as f64 / 1_000_000_000.;
         if is_gzipped {
-            est_bases *= 1.5; //rough estimate of compression ratio
+            est_bases += file_gbytes * 1.5; //rough estimate of compression ratio
         } else {
-            est_bases /= 2.;
+            est_bases += file_gbytes / 2.;
         }
     }
-    let bf_size = (est_bases / 2.0).min(200.0).max(2.0);
+    // ~4 bits per input base. The bloom filter only keeps singleton k-mers out of the count
+    // table; its size never changes the result (counts are exact in the second pass), only
+    // memory. 4 bits/base gave no measurable false positives on simulated HiFi metagenomes
+    // and 2 bits/base 2.7% extra table entries, so the old 2 GB floor (10x what a 400 Mbp
+    // dataset needs, and the peak RSS of every run under ~4 Gbp) is lowered to 0.25 GB.
+    let bf_size = (est_bases / 2.0).min(200.0).max(BLOOM_MIN_GBYTES);
     return bf_size;
 }
 
