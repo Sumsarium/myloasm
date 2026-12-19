@@ -136,6 +136,10 @@ pub struct Cli {
     #[arg(long, default_value_t = 500_000., help_heading = "Output thresholds")]
     pub dereplication_length: f32,
 
+    /// Experimental: compute polishing consensus on the GPU (needs a build with --features gpu)
+    #[arg(long, default_value_t=false, help_heading = CLI_HEADINGS[2], hide = true)]
+    pub gpu_polish: bool,
+
     /// No polishing (not recommended)
     #[arg(long, default_value_t=false, help_heading = CLI_HEADINGS[2], hide = true)]
     pub no_polish: bool,

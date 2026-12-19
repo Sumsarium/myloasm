@@ -4,7 +4,9 @@ use crate::constants::ID_THRESHOLD_ITERS;
 use crate::constants::POLISHED_CONTIGS_NAME;
 use crate::graph::GraphNode;
 use crate::polishing::consensus2::join_circular_ends;
+use crate::gpu_poa::GpuPoa;
 use crate::polishing::consensus2::PoaConsensusBuilder;
+use crate::polishing::consensus2::PreparedWindow;
 //use crate::small_genomes;
 use crate::seeding::*;
 use crate::types::*;
@@ -41,6 +43,18 @@ fn polish_contig(
     twin_reads: &[TwinRead],
     args: &Cli,
 ) -> Option<(String, Vec<u8>)> {
+    let poa_cons_builder = fill_builder(contig, twin_reads, args)?;
+    log::trace!("Starting POA consensus for u{} ...", contig.node_id);
+    let cons = poa_cons_builder.spoa_blocks();
+    finalize_contig(contig, final_graph, cons, args)
+}
+
+/// Collects the aligned read slices of every polishing window of `contig`.
+fn fill_builder(
+    contig: &UnitigNode,
+    twin_reads: &[TwinRead],
+    args: &Cli,
+) -> Option<PoaConsensusBuilder> {
     log::trace!("Processing alignments for u{} ...", contig.node_id);
     let boundaries = contig.mapping_info.max_alignment_boundaries.as_ref()?;
     if boundaries.len() == 1 {
@@ -63,10 +77,16 @@ fn polish_contig(
 
     poa_cons_builder.process_mapping_boundaries(&mut mapping_boundaries, twin_reads);
     drop(mapping_boundaries);
-    log::trace!("Starting POA consensus for u{} ...", contig.node_id);
+    Some(poa_cons_builder)
+}
 
-    let cons = poa_cons_builder.spoa_blocks();
-
+/// Joins window consensuses into the contig, closes circular contigs and builds the header.
+fn finalize_contig(
+    contig: &UnitigNode,
+    final_graph: &UnitigGraph,
+    cons: Vec<Vec<u8>>,
+    args: &Cli,
+) -> Option<(String, Vec<u8>)> {
     let mut final_seq = Vec::with_capacity(cons.iter().map(|c| c.len()).sum());
     for consensus in cons {
         final_seq.extend(consensus);
@@ -133,6 +153,77 @@ fn polish_contig(
     Some((header, final_seq))
 }
 
+const POLISH_WINDOW_STEP: usize = 405;
+/// Target number of windows per GPU call (batches below ~400 windows run at half speed).
+const GPU_GROUP_WINDOWS: usize = 20_000;
+/// Upper bound on aligned read bases held at once when grouping contigs for the GPU.
+const GPU_GROUP_MAX_WEIGHT: u64 = 1_000_000_000;
+
+/// GPU variant of polishing a group of contigs: windows of all contigs in the group are
+/// prepared on the CPU, eligible ones go to the GPU in one call, the rest (and any the GPU
+/// fails on) are computed on the CPU exactly as without the GPU.
+fn polish_group_gpu(
+    group: &[&UnitigNode],
+    final_graph: &UnitigGraph,
+    twin_reads: &[TwinRead],
+    args: &Cli,
+    gpu: &GpuPoa,
+) -> Vec<Option<(String, Vec<u8>)>> {
+    let mut prepared: Vec<Option<(PoaConsensusBuilder, Vec<PreparedWindow>)>> = group
+        .par_iter()
+        .map(|contig| {
+            let mut builder = fill_builder(contig, twin_reads, args)?;
+            let windows = builder.prepare_windows();
+            Some((builder, windows))
+        })
+        .collect();
+
+    let mut eligible: Vec<(usize, usize)> = vec![];
+    for (c, p) in prepared.iter().enumerate() {
+        if let Some((_, windows)) = p {
+            for (w, win) in windows.iter().enumerate() {
+                if win.gpu_eligible {
+                    eligible.push((c, w));
+                }
+            }
+        }
+    }
+    let refs: Vec<&PreparedWindow> = eligible
+        .iter()
+        .map(|&(c, w)| &prepared[c].as_ref().unwrap().1[w])
+        .collect();
+    let gpu_start = std::time::Instant::now();
+    let gpu_results = gpu.consensus(&refs);
+    let n_ok = gpu_results.iter().filter(|r| r.is_some()).count();
+    log::debug!(
+        "GPU consensus for {} windows ({} ok, {} fall back to CPU) in {:?}",
+        refs.len(),
+        n_ok,
+        refs.len() - n_ok,
+        gpu_start.elapsed()
+    );
+    drop(refs);
+
+    let mut per_contig: Vec<Vec<Option<Vec<u8>>>> = prepared
+        .iter()
+        .map(|p| p.as_ref().map_or(vec![], |(_, w)| vec![None; w.len()]))
+        .collect();
+    for ((c, w), res) in eligible.into_iter().zip(gpu_results.into_iter()) {
+        per_contig[c][w] = res;
+    }
+
+    prepared
+        .par_drain(..)
+        .zip(per_contig.into_par_iter())
+        .zip(group.par_iter())
+        .map(|((p, gpu_cons), contig)| {
+            let (builder, windows) = p?;
+            let cons = builder.finish_windows(windows, gpu_cons);
+            finalize_contig(contig, final_graph, cons, args)
+        })
+        .collect()
+}
+
 pub fn polish_assembly(final_graph: UnitigGraph, twin_reads: Vec<TwinRead>, args: &Cli) {
     let fasta_out_path = Path::new(args.output_dir.as_str()).join(POLISHED_CONTIGS_NAME);
     let mut fasta_writer = BufWriter::new(File::create(fasta_out_path).unwrap());
@@ -153,21 +244,53 @@ pub fn polish_assembly(final_graph: UnitigGraph, twin_reads: Vec<TwinRead>, args
     // at what the one-contig-at-a-time version needed, while groups of small contigs
     // are polished concurrently instead of one after another.
     let weights: Vec<u64> = passing.iter().map(|c| polishing_weight(c)).collect();
-    let cap = weights.iter().copied().max().unwrap_or(0).max(1);
+    let mut cap = weights.iter().copied().max().unwrap_or(0).max(1);
+
+    let gpu = if args.gpu_polish {
+        match GpuPoa::new() {
+            Some(g) => {
+                log::info!("GPU polishing enabled (cudapoa).");
+                // The GPU needs thousands of windows per call to be efficient, so allow
+                // larger contig groups (bounded by GPU_GROUP_MAX_WEIGHT aligned bases).
+                cap = cap.max(GPU_GROUP_MAX_WEIGHT);
+                Some(g)
+            }
+            None => {
+                log::warn!("--gpu-polish requested but no GPU backend is available (build with --features gpu and check the CUDA device). Polishing on the CPU.");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let window_counts: Vec<usize> = passing
+        .iter()
+        .map(|c| c.base_seq().len() / POLISH_WINDOW_STEP + 1)
+        .collect();
 
     let mut start = 0;
     while start < passing.len() {
         let mut end = start;
         let mut group_weight = 0u64;
-        while end < passing.len() && (end == start || group_weight + weights[end] <= cap) {
+        let mut group_windows = 0usize;
+        while end < passing.len()
+            && (end == start
+                || (group_weight + weights[end] <= cap
+                    && (gpu.is_none() || group_windows < GPU_GROUP_WINDOWS)))
+        {
             group_weight += weights[end];
+            group_windows += window_counts[end];
             end += 1;
         }
 
-        let results: Vec<Option<(String, Vec<u8>)>> = passing[start..end]
-            .par_iter()
-            .map(|contig| polish_contig(contig, &final_graph, &twin_reads, args))
-            .collect();
+        let results: Vec<Option<(String, Vec<u8>)>> = if let Some(gpu) = gpu.as_ref() {
+            polish_group_gpu(&passing[start..end], &final_graph, &twin_reads, args, gpu)
+        } else {
+            passing[start..end]
+                .par_iter()
+                .map(|contig| polish_contig(contig, &final_graph, &twin_reads, args))
+                .collect()
+        };
 
         for (header, final_seq) in results.into_iter().flatten() {
             //Output user logging info at 10% intervals
