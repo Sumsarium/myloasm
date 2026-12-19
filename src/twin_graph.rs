@@ -1526,8 +1526,19 @@ pub fn remove_contained_reads_twin(
 /// sequence and iterates in the same order. That keeps downstream candidate ordering, and
 /// therefore the assembly, unchanged.
 pub struct ShardedKmerIndex {
-    shards: Vec<FxHashMap<Kmer48, FxHashSet<u32>>>,
+    shards: Vec<IndexShard>,
 }
+
+/// One hash shard of the containment index: k-mer -> (offset, len) into `ids`, which holds
+/// each k-mer's read ids sorted ascending and deduplicated. Much smaller than a hash set per
+/// k-mer (~20 bytes per k-mer + 4 per occurrence instead of ~100 per k-mer).
+struct IndexShard {
+    map: FxHashMap<Kmer48, (u32, u32)>,
+    ids: Vec<u32>,
+}
+
+/// Reads decoded at once while building the index; bounds the decoded-k-mer buffer.
+const INDEX_BUILD_CHUNK: usize = 4096;
 
 impl ShardedKmerIndex {
     #[inline]
@@ -1542,57 +1553,79 @@ impl ShardedKmerIndex {
         num_shards: usize,
     ) -> Self {
         let num_shards = num_shards.max(1);
-        // Decode (expensive) in parallel; keep only the subsampled k-mers.
-        let per_read: Vec<Vec<Kmer48>> = sorted_read_indices
-            .par_iter()
-            .map(|&i| {
-                twin_reads[i]
-                    .minimizer_kmers()
-                    .into_iter()
-                    .filter(|y| hash64(y) % subsample_rate == 0)
-                    .collect()
-            })
-            .collect();
-        let shards = (0..num_shards)
-            .into_par_iter()
-            .map(|shard| {
-                let mut acc: FxHashMap<Kmer48, FxHashSet<u32>> = FxHashMap::default();
-                for (&i, kmers) in sorted_read_indices.iter().zip(per_read.iter()) {
+        let mut pairs: Vec<Vec<(Kmer48, u32)>> = vec![vec![]; num_shards];
+        for chunk in sorted_read_indices.chunks(INDEX_BUILD_CHUNK) {
+            // Decode (expensive) in parallel; keep only the subsampled k-mers.
+            let per_read: Vec<Vec<Kmer48>> = chunk
+                .par_iter()
+                .map(|&i| {
+                    twin_reads[i]
+                        .minimizer_kmers()
+                        .into_iter()
+                        .filter(|y| hash64(y) % subsample_rate == 0)
+                        .collect()
+                })
+                .collect();
+            pairs.par_iter_mut().enumerate().for_each(|(shard, out)| {
+                for (&i, kmers) in chunk.iter().zip(per_read.iter()) {
                     for y in kmers.iter() {
-                        if Self::shard_of(y, num_shards) != shard {
-                            continue;
+                        if Self::shard_of(y, num_shards) == shard {
+                            out.push((*y, i as u32));
                         }
-                        acc.entry(*y)
-                            .or_insert(FxHashSet::default())
-                            .insert(i as u32);
                     }
                 }
-                acc
+            });
+        }
+        let shards = pairs
+            .into_par_iter()
+            .map(|mut p| {
+                p.sort_unstable_by_key(|&(k, id)| (k.to_u64(), id));
+                p.dedup();
+                let mut ids = Vec::with_capacity(p.len());
+                let mut map = FxHashMap::default();
+                let mut start = 0;
+                while start < p.len() {
+                    let key = p[start].0;
+                    let mut end = start;
+                    while end < p.len() && p[end].0 == key {
+                        ids.push(p[end].1);
+                        end += 1;
+                    }
+                    map.insert(key, (start as u32, (end - start) as u32));
+                    start = end;
+                }
+                drop(p);
+                map.shrink_to_fit();
+                IndexShard { map, ids }
             })
             .collect();
         ShardedKmerIndex { shards }
     }
 
     #[inline]
-    pub fn get(&self, kmer: &Kmer48) -> Option<&FxHashSet<u32>> {
-        self.shards[Self::shard_of(kmer, self.shards.len())].get(kmer)
+    pub fn get(&self, kmer: &Kmer48) -> Option<&[u32]> {
+        let shard = &self.shards[Self::shard_of(kmer, self.shards.len())];
+        shard
+            .map
+            .get(kmer)
+            .map(|&(off, len)| &shard.ids[off as usize..(off + len) as usize])
     }
 
     pub fn len(&self) -> usize {
-        self.shards.iter().map(|s| s.len()).sum()
+        self.shards.iter().map(|s| s.map.len()).sum()
     }
 
     pub fn value_lens(&self) -> Vec<usize> {
         self.shards
             .iter()
-            .flat_map(|s| s.values().map(|v| v.len()))
+            .flat_map(|s| s.map.values().map(|v| v.1 as usize))
             .collect()
     }
 
     pub fn retain_smaller_than(&mut self, threshold: usize) {
         self.shards
             .par_iter_mut()
-            .for_each(|s| s.retain(|_, v| v.len() < threshold));
+            .for_each(|s| s.map.retain(|_, v| (v.1 as usize) < threshold));
     }
 }
 
