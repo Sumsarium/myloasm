@@ -12,158 +12,180 @@ use crate::unitig::*;
 use fxhash::FxHashMap;
 //use rust_htslib::bam::header::HeaderRecord;
 //use rust_htslib::bam::{Header, HeaderView};
+use rayon::prelude::*;
 use rust_lapper::Interval;
 use std::fs::File;
 use std::io::BufWriter;
 use std::io::Write;
 use std::path::Path;
 
+/// Polishing work for one contig is roughly proportional to the number of aligned read
+/// bases it holds. Used to group contigs so that several can be polished at once without
+/// holding more read sequence in memory than the single heaviest contig already needs.
+fn polishing_weight(contig: &UnitigNode) -> u64 {
+    match contig.mapping_info.max_alignment_boundaries.as_ref() {
+        Some(lapper) => lapper
+            .iter()
+            .map(|iv| (iv.stop.saturating_sub(iv.start)) as u64)
+            .sum(),
+        None => 0,
+    }
+}
+
+/// Polishes one contig. Returns the FASTA header (without '>') and sequence, or `None`
+/// when the contig is skipped. Window-level work inside a contig stays parallel; calling
+/// this from several rayon tasks at once lets small contigs fill idle threads.
+fn polish_contig(
+    contig: &UnitigNode,
+    final_graph: &UnitigGraph,
+    twin_reads: &[TwinRead],
+    args: &Cli,
+) -> Option<(String, Vec<u8>)> {
+    log::trace!("Processing alignments for u{} ...", contig.node_id);
+    let boundaries = contig.mapping_info.max_alignment_boundaries.as_ref()?;
+    if boundaries.len() == 1 {
+        return None;
+    }
+    let mut poa_cons_builder = PoaConsensusBuilder::new(
+        contig.base_seq().len(),
+        format!("u{}", contig.node_id),
+        contig
+            .base_seq()
+            .iter()
+            .map(|x| bits_to_ascii(x as u8))
+            .collect::<Vec<u8>>(),
+        args,
+    );
+    poa_cons_builder.generate_breakpoints(405, 205);
+    let mut mapping_boundaries = boundaries
+        .iter()
+        .collect::<Vec<&Interval<u32, SmallTwinOl>>>();
+
+    poa_cons_builder.process_mapping_boundaries(&mut mapping_boundaries, twin_reads);
+    drop(mapping_boundaries);
+    log::trace!("Starting POA consensus for u{} ...", contig.node_id);
+
+    let cons = poa_cons_builder.spoa_blocks();
+
+    let mut final_seq = Vec::with_capacity(cons.iter().map(|c| c.len()).sum());
+    for consensus in cons {
+        final_seq.extend(consensus);
+    }
+
+    let mut circ_string = "circular-no".to_string();
+
+    if let Some(circ_edge_id) = contig.get_circular_edge() {
+        let edge = final_graph.edges[circ_edge_id].as_ref().unwrap();
+        join_circular_ends(
+            &mut final_seq,
+            edge.overlap.overlap_len_bases,
+            edge.overlap.hang1,
+            edge.overlap.hang2,
+            &format!("u{}", &contig.node_id),
+            args,
+        );
+        let avg_cov = contig
+            .min_read_depth_multi
+            .unwrap_or([0.; ID_THRESHOLD_ITERS])
+            .iter()
+            .map(|x| *x)
+            .sum::<f64>()
+            / ID_THRESHOLD_ITERS as f64;
+
+        if contig.is_circular_strict() && (avg_cov > 5.5 || final_seq.len() > 1_000_000) {
+            circ_string = CIRC_STRICT_STRING.to_string();
+        } else if contig.has_circular_walk() {
+            circ_string = "circular-possibly".to_string();
+        }
+    }
+
+    //small_genomes::fix_multimers(&contig, &twin_reads, &mut final_seq, args);
+
+    if final_seq.len() == 0 {
+        log::debug!(
+            "Contig u{} has no sequence after polishing, skipping...",
+            contig.node_id
+        );
+        return None;
+    }
+
+    let depths = contig.min_read_depth_multi.unwrap_or([0., 0., 0.]);
+    let depth_string = format!("{}-{}-{}", depths[0], depths[1], depths[2]);
+    let kmer_mult = kmer_multiplicity(&final_seq);
+    let duplicate_status;
+    if kmer_mult < 1.10 {
+        duplicate_status = "no";
+    } else if kmer_mult < 1.50 {
+        duplicate_status = "possibly";
+    } else {
+        duplicate_status = "yes";
+    }
+
+    let header = format!(
+        "u{}ctg_len-{}_{}_depth-{}_duplicated-{} mult={:.2}",
+        contig.node_id,
+        final_seq.len(),
+        circ_string,
+        depth_string,
+        duplicate_status,
+        kmer_mult
+    );
+    Some((header, final_seq))
+}
+
 pub fn polish_assembly(final_graph: UnitigGraph, twin_reads: Vec<TwinRead>, args: &Cli) {
     let fasta_out_path = Path::new(args.output_dir.as_str()).join(POLISHED_CONTIGS_NAME);
     let mut fasta_writer = BufWriter::new(File::create(fasta_out_path).unwrap());
     let mut total_count = 0;
     let mut reset_count = 0;
-    let num_passing_nodes = final_graph
+
+    // Same order as before (BTreeMap order), so the output file is unchanged.
+    let passing: Vec<&UnitigNode> = final_graph
         .nodes
         .iter()
         .filter(|(_, contig)| UnitigGraph::unitig_pass_filter(contig, args))
-        .count();
+        .map(|(_, contig)| contig)
+        .collect();
+    let num_passing_nodes = passing.len();
 
-    final_graph.nodes.iter().for_each(|(_, contig)| {
-        if !UnitigGraph::unitig_pass_filter(contig, args) {
-            return;
-        }
-        log::trace!("Processing alignments for u{} ...", contig.node_id);
-        let mut poa_cons_builder = PoaConsensusBuilder::new(
-            contig.base_seq().len(),
-            format!("u{}", contig.node_id),
-            contig
-                .base_seq()
-                .iter()
-                .map(|x| bits_to_ascii(x as u8))
-                .collect::<Vec<u8>>(),
-            args,
-        );
-        poa_cons_builder.generate_breakpoints(405, 205);
-        if contig.mapping_info.max_alignment_boundaries.is_none() {
-            return;
-        }
-        if contig
-            .mapping_info
-            .max_alignment_boundaries
-            .as_ref()
-            .unwrap()
-            .len()
-            == 1
-        {
-            return;
-        }
-        let mut mapping_boundaries = contig
-            .mapping_info
-            .max_alignment_boundaries
-            .as_ref()
-            .unwrap()
-            .iter()
-            .collect::<Vec<&Interval<u32, SmallTwinOl>>>();
+    // Group consecutive contigs so that the total polishing weight of a group never
+    // exceeds that of the heaviest single contig. Peak polishing memory therefore stays
+    // at what the one-contig-at-a-time version needed, while groups of small contigs
+    // are polished concurrently instead of one after another.
+    let weights: Vec<u64> = passing.iter().map(|c| polishing_weight(c)).collect();
+    let cap = weights.iter().copied().max().unwrap_or(0).max(1);
 
-        poa_cons_builder.process_mapping_boundaries(&mut mapping_boundaries, &twin_reads);
-        let (
-            _blocks_filled,
-            _total_seqs,
-            _max_seqs,
-            _median_seqs,
-            _suspicious_blocks,
-            _max_length_seq,
-        ) = poa_cons_builder.get_block_stats();
-        log::trace!("Starting POA consensus for u{} ...", contig.node_id);
-
-        let cons = poa_cons_builder.spoa_blocks();
-
-        let mut final_seq = Vec::new();
-
-        for consensus in cons {
-            final_seq.extend(consensus);
+    let mut start = 0;
+    while start < passing.len() {
+        let mut end = start;
+        let mut group_weight = 0u64;
+        while end < passing.len() && (end == start || group_weight + weights[end] <= cap) {
+            group_weight += weights[end];
+            end += 1;
         }
 
-        let mut circ_string = "circular-no".to_string();
+        let results: Vec<Option<(String, Vec<u8>)>> = passing[start..end]
+            .par_iter()
+            .map(|contig| polish_contig(contig, &final_graph, &twin_reads, args))
+            .collect();
 
-        if let Some(circ_edge_id) = contig.get_circular_edge() {
-            let edge = final_graph.edges[circ_edge_id].as_ref().unwrap();
-            join_circular_ends(
-                &mut final_seq,
-                edge.overlap.overlap_len_bases,
-                edge.overlap.hang1,
-                edge.overlap.hang2,
-                &format!("u{}", &contig.node_id),
-                args,
-            );
-            let avg_cov = contig
-                .min_read_depth_multi
-                .unwrap_or([0.; ID_THRESHOLD_ITERS])
-                .iter()
-                .map(|x| *x)
-                .sum::<f64>()
-                / ID_THRESHOLD_ITERS as f64;
-
-            if contig.is_circular_strict() && (avg_cov > 5.5 || final_seq.len() > 1_000_000) {
-                circ_string = CIRC_STRICT_STRING.to_string();
-            } else if contig.has_circular_walk() {
-                circ_string = "circular-possibly".to_string();
+        for (header, final_seq) in results.into_iter().flatten() {
+            //Output user logging info at 10% intervals
+            if reset_count == num_passing_nodes / 10 {
+                log::info!(
+                    "Polished {:.0}% of contigs...",
+                    (total_count as f64 / num_passing_nodes as f64) * 100.0
+                );
+                reset_count = 0;
             }
+            write!(&mut fasta_writer, ">{}\n", header).unwrap();
+            fasta_writer.write_all(&final_seq).unwrap();
+            fasta_writer.write_all(b"\n").unwrap();
+            total_count += 1;
+            reset_count += 1;
         }
-
-        //small_genomes::fix_multimers(&contig, &twin_reads, &mut final_seq, args);
-
-        //Output user logging info at 10% intervals
-        if reset_count == num_passing_nodes / 10 {
-            log::info!(
-                "Polished {:.0}% of contigs...",
-                //(total_count as f64/num_passing_nodes as f64)*100.0); set to 10,20,30...%
-                (total_count as f64 / num_passing_nodes as f64) * 100.0
-            );
-            reset_count = 0;
-        }
-
-        if final_seq.len() == 0 {
-            log::debug!(
-                "Contig u{} has no sequence after polishing, skipping...",
-                contig.node_id
-            );
-            return;
-        }
-
-        let depths = contig.min_read_depth_multi.unwrap_or([0., 0., 0.]);
-        let depth_string = format!("{}-{}-{}", depths[0], depths[1], depths[2]);
-        let kmer_mult = kmer_multiplicity(&final_seq);
-        let duplicate_status;
-        if kmer_mult < 1.10 {
-            duplicate_status = "no";
-        } else if kmer_mult < 1.50 {
-            duplicate_status = "possibly";
-        } else {
-            duplicate_status = "yes";
-        }
-
-        write!(
-            &mut fasta_writer,
-            ">u{}ctg_len-{}_{}_depth-{}_duplicated-{} mult={:.2}\n",
-            contig.node_id,
-            final_seq.len(),
-            circ_string,
-            depth_string,
-            duplicate_status,
-            kmer_mult
-        )
-        .unwrap();
-        write!(
-            &mut fasta_writer,
-            "{}\n",
-            std::str::from_utf8(&final_seq).unwrap()
-        )
-        .unwrap();
-        total_count += 1;
-        reset_count += 1;
-    });
+        start = end;
+    }
 }
 
 pub fn kmer_multiplicity(seq: &[u8]) -> f64 {
