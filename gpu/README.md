@@ -9,8 +9,16 @@ the CPU-only build.
 
 ## Build
 
-GenomeWorks has not been released since 2021 and expects CUDA 11.x with GCC <= 11.
-Tested with CUDA 11.8, GCC 11, cmake < 3.27, on an RTX 3060 Ti (driver CUDA 13.2).
+GenomeWorks has not been released since 2021, but its cudapoa module builds unchanged with
+current toolchains. Tested on an RTX 3060 Ti (driver CUDA 13.2) with:
+
+- CUDA 12.6 + GCC 13 (recommended), e.g. conda packages `cuda-toolkit=12.6`, `gcc=13`,
+  `gxx=13`, `cmake<3.27`. With conda's CUDA 12 packages, put `$CUDA_HOME/nvvm/bin` on `PATH`
+  (nvcc needs `cicc` from there); `gpu/build_shim.sh` already looks for headers under
+  `$CUDA_HOME/targets/x86_64-linux/include`.
+- CUDA 11.8 + GCC 11, cmake < 3.27.
+
+Both gave byte-identical assemblies on the test datasets. CUDA 13 is untested.
 
 1. Build GenomeWorks' cudapoa (only that module is needed):
    - comment out `add_subdirectory(cudamapper|cudaaligner|cudaextender)` in its `CMakeLists.txt`

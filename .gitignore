@@ -8,3 +8,4 @@ old_build.rs
 /myloasm-out
 *.py
 /target-gpu
+/target-gpu12
