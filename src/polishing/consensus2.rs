@@ -28,6 +28,29 @@ pub struct BaseConsensusSimple {
     pub prev_nonins_weight: u32,
 }
 
+/// A polishing window after read filtering/ranking, ready for a consensus engine.
+pub struct PreparedWindow {
+    pub i: usize,
+    /// Null-terminated read slices, best first (at most MAX_OL_POLISHING).
+    pub seqs: Vec<Vec<u8>>,
+    /// Null-terminated Phred+33 qualities matching `seqs`.
+    pub quals: Vec<Vec<u8>>,
+    window_span: usize,
+    seventy_five_length: usize,
+    use_hpc: bool,
+    use_abpoa: bool,
+    /// True when the CPU path would call abPOA on the raw (non-HPC) reads; only these
+    /// windows may be handed to the GPU.
+    pub gpu_eligible: bool,
+}
+
+impl PreparedWindow {
+    fn with_gpu_eligibility(mut self, force_hpc: bool) -> Self {
+        self.gpu_eligible = self.seqs.len() >= 2 && !(self.use_hpc || force_hpc) && self.use_abpoa;
+        self
+    }
+}
+
 pub struct PoaConsensusBuilder {
     seq: Vec<Mutex<Vec<Vec<u8>>>>,
     qual: Vec<Mutex<Vec<Vec<u8>>>>,
@@ -60,7 +83,171 @@ fn compare_cigars(a: &OpLenVec, b: &OpLenVec) -> Ordering {
 }
 
 impl PoaConsensusBuilder {
-    pub fn spoa_blocks(self) -> Vec<Vec<u8>> {
+    /// CPU-only consensus for every window: prepare, then finish without GPU results.
+    pub fn spoa_blocks(mut self) -> Vec<Vec<u8>> {
+        let prepared = self.prepare_windows();
+        let gpu = vec![None; prepared.len()];
+        self.finish_windows(prepared, gpu)
+    }
+
+    /// First half of window polishing: filter, rank and truncate the reads of every window
+    /// and decide which consensus engine it needs. Moves the reads out of the builder.
+    pub fn prepare_windows(&mut self) -> Vec<PreparedWindow> {
+        (0..self.seq.len())
+            .into_par_iter()
+            .map(|i| self.prepare_window(i))
+            .collect()
+    }
+
+    fn prepare_window(&self, i: usize) -> PreparedWindow {
+        let mut seqs = std::mem::take(&mut *self.seq[i].lock().unwrap());
+        let mut quals = std::mem::take(&mut *self.qual[i].lock().unwrap());
+        let mut orders = std::mem::take(&mut *self.order[i].lock().unwrap());
+        let window_span = ((i + 1) * self.bp_len + self.window_overlap_len)
+            .min(self.genome.len())
+            .saturating_sub(i * self.bp_len);
+
+        assert!(seqs.len() == quals.len());
+        assert!(seqs.len() == orders.len());
+
+        let max_len = seqs.iter().map(|x| x.len()).max().unwrap_or(0).min(self.window_overlap_len + self.bp_len);
+
+        if seqs.len() <= 3 {
+            let keep = seqs
+                .iter()
+                .map(|seq| seq.len() > max_len * 4 / 5)
+                .collect::<Vec<_>>();
+            let mut item_i = 0;
+            seqs.retain(|_| {
+                let retain = keep[item_i];
+                item_i += 1;
+                retain
+            });
+            item_i = 0;
+            quals.retain(|_| {
+                let retain = keep[item_i];
+                item_i += 1;
+                retain
+            });
+            item_i = 0;
+            orders.retain(|_| {
+                let retain = keep[item_i];
+                item_i += 1;
+                retain
+            });
+        }
+
+        let mut ranked_indices = Vec::with_capacity(quals.len());
+        let mut length_dist = vec![];
+        for (i, qual) in quals.iter().enumerate() {
+            let mean_qual = estimate_sequence_identity(Some(&qual[0..qual.len()-1])).unwrap_or(0.0);
+
+            if mean_qual < self.args.min_qual_polishing {
+                continue;
+            }
+
+            // IMPORTANT!!!!
+            // If the entire string is qual 0, it STALLS the polishing step (spoa does not finish)
+            if qual[0..qual.len()-1].iter().all(|&q| q == 33) {
+                continue;
+            }
+
+            length_dist.push(qual.len());
+            ranked_indices.push((i, mean_qual as i32));
+        }
+        length_dist.sort();
+        let median_length_dist;
+        let twenty_five_length;
+        let seventy_five_length;
+        if ranked_indices.is_empty() {
+            median_length_dist = self.window_overlap_len + self.bp_len;
+            twenty_five_length = self.window_overlap_len + self.bp_len;
+            seventy_five_length = self.window_overlap_len + self.bp_len;
+        } else {
+            median_length_dist = length_dist[length_dist.len() / 2];
+            twenty_five_length = length_dist[length_dist.len() / 4];
+            seventy_five_length = length_dist[length_dist.len() * 3 / 4];
+        }
+        log::trace!("Median length distribution: {} ({}-{}) with {} seqs at block {}", median_length_dist, twenty_five_length, seventy_five_length, ranked_indices.len(), i);
+
+        for (i, mean_qual) in ranked_indices.iter_mut() {
+            //De-prioritize reads that are very different in length from the median
+            let length_penalty = (seventy_five_length as i32 - quals[*i].len() as i32).abs();
+            *mean_qual -= length_penalty;
+        }
+
+        // Use the stable mapping rank to break equal-score ties. Sequence and
+        // quality bytes make the result deterministic even if duplicate mapping
+        // records have identical keys. No sequence data is copied here.
+        ranked_indices.sort_by(|(index_a, score_a), (index_b, score_b)| {
+            score_b
+                .cmp(score_a)
+                .then_with(|| orders[*index_a].cmp(&orders[*index_b]))
+                .then_with(|| seqs[*index_a].cmp(&seqs[*index_b]))
+                .then_with(|| quals[*index_a].cmp(&quals[*index_b]))
+        });
+        if seqs.len() > 20 {
+            let trim = ranked_indices.len() / 20;
+            if ranked_indices.len() > 10 {
+                ranked_indices.truncate(ranked_indices.len() - trim);
+            } else {
+                log::debug!("Many low quality sequences ({}) for block {} of contig {}, proceeding with available sequences", seqs.len() - ranked_indices.len(), i, self.contig_name);
+            }
+        }
+
+        // Truncate the index list before moving sequences, avoiding temporary
+        // ownership of candidates that will immediately be discarded.
+        ranked_indices.truncate(MAX_OL_POLISHING);
+        let seqs = ranked_indices
+            .iter()
+            .map(|&(i, _)| std::mem::take(&mut seqs[i]))
+            .collect::<Vec<_>>();
+        let quals = ranked_indices
+            .iter()
+            .map(|&(i, _)| std::mem::take(&mut quals[i]))
+            .collect::<Vec<_>>();
+
+        let mut max_run = 0;
+        if seqs.len() > 0{
+            let mut current_base = seqs[0][0];
+            let mut current_run = 0;
+            for base in seqs[0].iter() {
+                if *base == current_base {
+                    current_run += 1;
+                }
+                else{
+                    current_base = *base;
+                    current_run = 1;
+                }
+                if current_run > max_run {
+                    max_run = current_run;
+                }
+            }
+        }
+
+        let use_hpc = if max_run >= 10 { true } else { false };
+        let use_abpoa = seventy_five_length - twenty_five_length < 100;
+        PreparedWindow {
+            i,
+            seqs,
+            quals,
+            window_span,
+            seventy_five_length,
+            use_hpc,
+            use_abpoa,
+            gpu_eligible: false,
+        }
+        .with_gpu_eligibility(self.args.hpc)
+    }
+
+    /// Second half of window polishing: compute (or take the GPU's) consensus for each
+    /// window, rescue/trim it, then join windows into the contig consensus.
+    /// `gpu_consensus[k]` is the GPU result for `prepared[k]`, if any.
+    pub fn finish_windows(
+        self,
+        prepared: Vec<PreparedWindow>,
+        gpu_consensus: Vec<Option<Vec<u8>>>,
+    ) -> Vec<Vec<u8>> {
         let consensus_max_length = 1500;
         let alignment_type = 1; // 0 local, 1 global, 2, semiglobal
         let match_score = 5;
@@ -68,173 +255,13 @@ impl PoaConsensusBuilder {
         let gap_open = -2;
         let gap_extend = -1;
         let num_rescued = std::sync::atomic::AtomicUsize::new(0);
+        assert_eq!(prepared.len(), gpu_consensus.len());
 
-        let consensuses = Mutex::new(vec![]);
-
-        // TODO DEBUG
-        // Open bufwriter for writing for this contig
-        // let file = File::create("consensus_latest.txt").unwrap();
-        // let writer = Mutex::new(BufWriter::new(file));
-
-        // let file = File::create("complete_consensus.txt").unwrap();
-        // let complete_writer = Mutex::new(BufWriter::new(file));
-
-        //parallel iter over seq and qual
-        self.seq
+        let mut consensuses: Vec<(usize, Vec<u8>)> = prepared
             .into_par_iter()
-            .zip(self.qual.into_par_iter())
-            .zip(self.order.into_par_iter())
-            .enumerate()
-            .for_each(|(i, ((seq, qual), order))| {
-                let mut seqs = seq.lock().unwrap();
-                let mut quals = qual.lock().unwrap();
-                let mut orders = order.lock().unwrap();
-                let debug = i % 100 == 0 && false;
-                let start_time_everything = std::time::Instant::now();
-                let window_span = ((i + 1) * self.bp_len + self.window_overlap_len)
-                    .min(self.genome.len())
-                    .saturating_sub(i * self.bp_len);
-
-                assert!(seqs.len() == quals.len());
-                assert!(seqs.len() == orders.len());
-                let preprocess_time = std::time::Instant::now();
-
-                let max_len = seqs.iter().map(|x| x.len()).max().unwrap_or(0).min(self.window_overlap_len + self.bp_len);
-
-                if seqs.len() <= 3 {
-                    let keep = seqs
-                        .iter()
-                        .map(|seq| seq.len() > max_len * 4 / 5)
-                        .collect::<Vec<_>>();
-                    let mut item_i = 0;
-                    seqs.retain(|_| {
-                        let retain = keep[item_i];
-                        item_i += 1;
-                        retain
-                    });
-                    item_i = 0;
-                    quals.retain(|_| {
-                        let retain = keep[item_i];
-                        item_i += 1;
-                        retain
-                    });
-                    item_i = 0;
-                    orders.retain(|_| {
-                        let retain = keep[item_i];
-                        item_i += 1;
-                        retain
-                    });
-                }
-
-                //log::trace!("Processing block {} of {}: {:?}",i, self.contig_name, seqs.iter().map(|x| x.len()).collect::<Vec<_>>());
-
-                let mut ranked_indices = Vec::with_capacity(quals.len());
-                let mut length_dist = vec![];
-                for (i, qual) in quals.iter().enumerate() {
-                    let mean_qual = estimate_sequence_identity(Some(&qual[0..qual.len()-1])).unwrap_or(0.0);
-
-                    if mean_qual < self.args.min_qual_polishing {
-                        continue;
-                    }
-
-                    // IMPORTANT!!!!
-                    // If the entire string is qual 0, it STALLS the polishing step (spoa does not finish)
-                    if qual[0..qual.len()-1].iter().all(|&q| q == 33) {
-                        continue;
-                    }
-
-                    //let mean_qual = qual.iter().map(|x| (*x - 33)as f64).sum::<f64>() / qual.len() as f64;
-                    length_dist.push(qual.len());
-                    ranked_indices.push((i, mean_qual as i32));
-                }
-                length_dist.sort();
-                let median_length_dist;
-                let twenty_five_length;
-                let seventy_five_length;
-                if ranked_indices.is_empty() {
-                    median_length_dist = self.window_overlap_len + self.bp_len;
-                    twenty_five_length = self.window_overlap_len + self.bp_len;
-                    seventy_five_length = self.window_overlap_len + self.bp_len;
-                } else {
-                    median_length_dist = length_dist[length_dist.len() / 2];
-                    twenty_five_length = length_dist[length_dist.len() / 4];
-                    seventy_five_length = length_dist[length_dist.len() * 3 / 4];
-                }
-                log::trace!("Median length distribution: {} ({}-{}) with {} seqs at block {}", median_length_dist, twenty_five_length, seventy_five_length, ranked_indices.len(), i);
-
-                for (i, mean_qual) in ranked_indices.iter_mut() {
-                    //De-prioritize reads that are very different in length from the median
-                    let length_penalty = (seventy_five_length as i32 - quals[*i].len() as i32).abs();
-                    *mean_qual -= length_penalty;
-                }
-
-                // Use the stable mapping rank to break equal-score ties. Sequence and
-                // quality bytes make the result deterministic even if duplicate mapping
-                // records have identical keys. No sequence data is copied here.
-                ranked_indices.sort_by(|(index_a, score_a), (index_b, score_b)| {
-                    score_b
-                        .cmp(score_a)
-                        .then_with(|| orders[*index_a].cmp(&orders[*index_b]))
-                        .then_with(|| seqs[*index_a].cmp(&seqs[*index_b]))
-                        .then_with(|| quals[*index_a].cmp(&quals[*index_b]))
-                });
-                if seqs.len() > 20 {
-                    let trim = ranked_indices.len() / 20;
-                    if ranked_indices.len() > 10 {
-                        ranked_indices.truncate(ranked_indices.len() - trim);
-                    } else {
-                        log::debug!("Many low quality sequences ({}) for block {} of contig {}, proceeding with available sequences", seqs.len() - ranked_indices.len(), i, self.contig_name);
-                    }
-                }
-
-                // Truncate the index list before moving sequences, avoiding temporary
-                // ownership of candidates that will immediately be discarded.
-                ranked_indices.truncate(MAX_OL_POLISHING);
-                let seqs = ranked_indices
-                    .iter()
-                    .map(|&(i, _)| std::mem::take(&mut seqs[i]))
-                    .collect::<Vec<_>>();
-                let quals = ranked_indices
-                    .iter()
-                    .map(|&(i, _)| std::mem::take(&mut quals[i]))
-                    .collect::<Vec<_>>();
-
-                //Write seqs and quals to consensus_latest.txt for debugging
-                // let writer = &mut writer.lock().unwrap();
-                // writeln!(writer, ">Block {} of contig {} with {} seqs", i, self.contig_name, seqs.len()).unwrap();
-                // for seq in seqs.iter() {
-                //     writeln!(writer, "{}", std::str::from_utf8(seq).unwrap()).unwrap();
-                // }
-                // for qual in quals.iter() {
-                //     writeln!(writer, "{}", std::str::from_utf8(qual).unwrap()).unwrap();
-                // }
-
-                let mut max_run = 0;
-                if seqs.len() > 0{
-                    let mut current_base = seqs[0][0];
-                    let mut current_run = 0;
-                    for base in seqs[0].iter() {
-                        if *base == current_base {
-                            current_run += 1;
-                        }
-                        else{
-                            current_base = *base;
-                            current_run = 1;
-                        }
-                        if current_run > max_run {
-                            max_run = current_run;
-                        }
-                    }
-                }
-
-                if debug {
-                    log::debug!("Processing time for block {} of contig {} with {} seqs and max homopolymer run {}: {:?}", 
-                    i, self.contig_name, seqs.len(), max_run, preprocess_time.elapsed());
-                }
-
-                let use_hpc = if max_run >= 10 { true } else { false };
-                let use_abpoa = seventy_five_length - twenty_five_length < 100;
-
+            .zip(gpu_consensus.into_par_iter())
+            .map(|(w, gpu_cons)| {
+                let PreparedWindow { i, seqs, quals, window_span, seventy_five_length, use_hpc, use_abpoa, .. } = w;
                 let mut cons;
                 if seqs.len() == 0{
                     let start = i * self.bp_len;
@@ -254,7 +281,6 @@ impl PoaConsensusBuilder {
                 else if use_hpc || self.args.hpc {
                     let hpc = hpc_compress_all(&seqs, &quals);
 
-                    let start_time = std::time::Instant::now();
                     cons = if use_abpoa{
                         abpoa_consensus_impl(&hpc.seqs, &hpc.quals, match_score, mismatch_score, gap_open, gap_extend)
                     } else {
@@ -270,31 +296,17 @@ impl PoaConsensusBuilder {
                             num_rescued.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
-                    if debug {
-                        log::debug!("POA consensus time for block {} of contig {} with {} HPC seqs: {:?}",
-                        i, self.contig_name, hpc.seqs.len(), start_time.elapsed());
-                    }
 
                     // Trim on the HPC consensus, then expand
-                    let start_time = std::time::Instant::now();
                     if quals.len() > 15 && self.args.new_polish_trimming {
                         cons = trim_consensus_by_coverage(&cons, &hpc.seqs);
                     }
-                    if debug {
-                        log::debug!("Trimming time for block {} of contig {} with HPC consensus length {}: {:?}", 
-                        i, self.contig_name, cons.len(), start_time.elapsed());
-                    }
-
-                    let start_time = std::time::Instant::now();
                     cons = expand_hpc_consensus(&cons, &hpc);
-                    if debug {
-                        log::debug!("HPC expansion time for block {} of contig {} with HPC consensus length {}: {:?}", 
-                        i, self.contig_name, cons.len(), start_time.elapsed());
-                    }
                 }
                 else{
-                    let start_time = std::time::Instant::now();
-                    cons = if use_abpoa{
+                    cons = if let Some(gpu_cons) = gpu_cons {
+                        gpu_cons
+                    } else if use_abpoa{
                         abpoa_consensus_impl(&seqs, &quals, match_score, mismatch_score, gap_open, gap_extend)
                     } else {
                         poa_consensus(&seqs, &quals, consensus_max_length, alignment_type, match_score, mismatch_score, gap_open, gap_extend)
@@ -309,44 +321,26 @@ impl PoaConsensusBuilder {
                             num_rescued.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
-                    if debug{
-                        log::debug!("POA consensus time for block {} of contig {} with {} seqs: {:?}",
-                        i, self.contig_name, seqs.len(), start_time.elapsed());
-                    }
 
                     // Trim consensus ends based on coverage
                     if quals.len() > 15 && self.args.new_polish_trimming{
-                        let start_time = std::time::Instant::now();
                         cons = trim_consensus_by_coverage(&cons, &seqs);
-                        if debug{
-                            log::debug!("Trimming time for block {} of contig {} with consensus length {}: {:?}", 
-                            i, self.contig_name, cons.len(), start_time.elapsed());
-                        }
                     }
                 }
 
                 if cons.len() as i32 - seventy_five_length as i32 > 300 && quals.len() >= 5 && (cons.len() as i32 - (self.bp_len + self.window_overlap_len) as i32) > 150{
-                    log::debug!("Warning: Consensus for block at approximately {} of {} is much longer than expected ({} vs {}). This may indicate low coverage or poor consensus.", 
+                    log::debug!("Warning: Consensus for block at approximately {} of {} is much longer than expected ({} vs {}). This may indicate low coverage or poor consensus.",
                     i * (self.bp_len), self.contig_name, cons.len(), seventy_five_length);
                 }
-
-                //log::trace!("Consensus for block {} complete", i);
-
-                if debug{
-                    log::debug!("Total processing time for block {} of contig {} with {} seqs: {:?}", 
-                    i, self.contig_name, seqs.len(), start_time_everything.elapsed());
-                }
-                consensuses.lock().unwrap().push((i, cons));
-
-                //writeln!(complete_writer.lock().unwrap(), "Block {} completed for {} with {} seqs", i, self.contig_name, seqs.len()).unwrap();
-            });
+                (i, cons)
+            })
+            .collect();
 
         log::trace!("Consensus building complete for {}", self.contig_name);
         let num_rescued = num_rescued.into_inner();
         if num_rescued > 0 {
             log::debug!("{}: rescued {} short polishing windows", self.contig_name, num_rescued);
         }
-        let mut consensuses = consensuses.into_inner().unwrap();
         consensuses.sort_by_key(|x| x.0);
         let consensuses = consensuses.into_iter().map(|x| x.1).collect::<Vec<_>>();
         // if log trace level
