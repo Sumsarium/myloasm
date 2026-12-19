@@ -40,6 +40,14 @@ use tikv_jemallocator::Jemalloc;
 #[global_allocator]
 static GLOBAL: Jemalloc = Jemalloc;
 
+// Return freed memory to the OS from a background thread. Without it, jemalloc only purges
+// an arena when that arena is used again, so memory freed by the many worker threads of
+// earlier steps stays resident for the rest of the run (~2x RSS during polishing).
+// Overridable at run time with the _RJEM_MALLOC_CONF environment variable.
+#[allow(non_upper_case_globals)]
+#[export_name = "_rjem_malloc_conf"]
+pub static malloc_conf: &[u8] = b"background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0\0";
+
 fn main() {
     let total_start_time = Instant::now();
     let mut args = cli::Cli::parse();
