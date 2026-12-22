@@ -48,7 +48,7 @@ See the [documentation](https://myloasm-docs.github.io/) for more information.
 installs `myloasm` into it:
 
 ```sh
-git clone --recursive https://github.com/bluenote-1577/myloasm && cd myloasm
+git clone --recursive https://github.com/Sumsarium/myloasm && cd myloasm
 conda/install.sh            # CPU build, environment "myloasm"
 conda/install.sh --gpu      # adds --gpu-polish (NVIDIA GPU), environment "myloasm-gpu"
 conda activate myloasm      # or myloasm-gpu
