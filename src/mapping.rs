@@ -7,6 +7,7 @@ use crate::constants::MIN_READ_LENGTH;
 use crate::constants::USE_SOLID_KMERS;
 use crate::graph::GraphNode;
 use crate::map_processing::*;
+use crate::minimizer_index::MinimizerIndex;
 use crate::polishing::alignment;
 use crate::seeding;
 use crate::twin_graph::same_strain;
@@ -179,20 +180,18 @@ fn _smith_waterman(
 // I learned about Borrow trait recently... lol
 pub fn find_exact_matches_with_full_index(
     seq1: &[(u32, FlagKmer48)],
-    index: &FxHashMap<Kmer48, Vec<HitInfo>>,
-    _reference_seqs_owned: Option<&FxHashMap<usize, TwinRead>>,
-    _reference_seqs_ref: Option<&FxHashMap<usize, &TwinRead>>,
+    index: &MinimizerIndex,
 ) -> FxHashMap<u32, Anchors> {
     let mut max_mult = 0;
     let mut matches = FxHashMap::default();
 
-    for (pos, flag_kmer) in seq1.iter() {
-        let s1 = flag_kmer.strand() as u32;
-        if let Some(indices) = index.get(&flag_kmer.kmer()) {
-            if indices.len() > max_mult {
-                max_mult = indices.len();
-            }
-            for hit in indices {
+    index.for_each_hits(
+        seq1,
+        |(_, flag_kmer)| flag_kmer.kmer(),
+        |(pos, flag_kmer), hits| {
+            let s1 = flag_kmer.strand() as u32;
+            max_mult = max_mult.max(hits.len());
+            for hit in hits {
                 let s2 = hit.contig_id_strand >> 31;
                 let contig = hit.contig_id_strand & 0x7FFF_FFFF;
                 let rel_strand = s1 ^ s2;
@@ -202,8 +201,8 @@ pub fn find_exact_matches_with_full_index(
                 };
                 matches.entry(contig).or_insert(vec![]).push(anchor);
             }
-        }
-    }
+        },
+    );
 
     matches
         .into_iter()
@@ -1365,61 +1364,22 @@ fn unitigs_to_tr(
     return tr_unitigs.into_inner().unwrap();
 }
 
-pub fn get_minimizer_index(
-    tr_owned: Option<&FxHashMap<usize, TwinRead>>,
-    tr_ref: Option<&FxHashMap<usize, &TwinRead>>,
-) -> FxHashMap<Kmer48, Vec<HitInfo>> {
-    let mut mini_index = FxHashMap::default();
-    if let Some(twinreads) = tr_owned {
-        let mut sorted_keys = twinreads.keys().collect::<Vec<_>>();
-        sorted_keys.sort();
-        for (&id, tr) in sorted_keys.iter().map(|&x| (x, &twinreads[x])) {
-            for (pos, mini) in tr.minimizers_vec_strand().into_iter() {
-                let hit = HitInfo {
-                    contig_id_strand: (mini.strand() as u32) << 31 | id as u32,
-                    position: pos,
-                };
-                mini_index.entry(mini.kmer()).or_insert(vec![]).push(hit);
-            }
-        }
-    } else if let Some(twinreads) = tr_ref {
-        let mut sorted_keys = twinreads.keys().collect::<Vec<_>>();
-        sorted_keys.sort();
-        for (&id, tr) in sorted_keys.iter().map(|&x| (x, &twinreads[x])) {
-            for (pos, mini) in tr.minimizers_vec_strand().into_iter() {
-                let hit = HitInfo {
-                    contig_id_strand: (mini.strand() as u32) << 31 | id as u32,
-                    position: pos,
-                };
-                mini_index.entry(mini.kmer()).or_insert(vec![]).push(hit);
-            }
-        }
-    } else {
-        panic!("No minimizer index provided");
-    }
-
-    if mini_index.len() == 0 {
-        return mini_index;
-    }
-
-    let mut minimizer_to_hit_count = mini_index.iter().map(|(_, v)| v.len()).collect::<Vec<_>>();
-
-    minimizer_to_hit_count.sort_by(|a, b| b.cmp(&a));
-    let threshold = minimizer_to_hit_count[minimizer_to_hit_count.len() / 100_000];
-    log::trace!(
-        "Minimizer index size: {}. Threshold: {}",
-        minimizer_to_hit_count.len(),
-        threshold
+/// `use_mph` (named after the index it used to select) filters frequent k-mers separately in
+/// three groups instead of all together, which can change the result slightly.
+pub fn get_minimizer_index<'a>(
+    reads: impl Iterator<Item = (&'a usize, &'a TwinRead)>,
+    use_mph: bool,
+) -> MinimizerIndex {
+    let reads = reads.map(|(&id, read)| (id, read)).collect::<Vec<_>>();
+    let start = std::time::Instant::now();
+    let index = MinimizerIndex::build(&reads, if use_mph { 3 } else { 1 });
+    log::debug!(
+        "Minimizer index of {} sequences: {:.2} GB, built in {:?}",
+        reads.len(),
+        index.bytes() as f64 / 1e9,
+        start.elapsed()
     );
-
-    // Only threshold when necessary
-    if mini_index.len() > 500_000 {
-        mini_index.retain(|_, v| v.len() < threshold);
-    }
-
-    mini_index.shrink_to_fit();
-
-    return mini_index;
+    index
 }
 
 /// Memory-efficient version that processes batches immediately and returns compact split plans
@@ -1464,7 +1424,7 @@ pub fn map_reads_to_outer_reads_efficient(
             .map(|&i| (i, &twin_reads[i]))
             .collect::<FxHashMap<usize, &TwinRead>>();
 
-        let mini_index = get_minimizer_index(None, Some(&tr_outer));
+        let mini_index = get_minimizer_index(tr_outer.iter().map(|(i, r)| (i, *r)), false);
         log::info!(
             "Built minimizer index for batch {}/{}. Mapping reads...",
             batch_index + 1,
@@ -1488,7 +1448,7 @@ pub fn map_reads_to_outer_reads_efficient(
             let start_index_time = std::time::Instant::now();
             let mini = read.minimizers_vec_strand();
             let mini_anchors =
-                find_exact_matches_with_full_index(&mini, &mini_index, None, Some(&tr_outer));
+                find_exact_matches_with_full_index(&mini, &mini_index);
             let elapsed_index_time = start_index_time.elapsed();
             drop(mini);
             let mut unitig_hits: Vec<TwinOverlap> = vec![];
@@ -1744,7 +1704,7 @@ pub fn map_reads_to_outer_reads(
             .map(|&i| (i, &twin_reads[i]))
             .collect::<FxHashMap<usize, &TwinRead>>();
 
-        let mini_index = get_minimizer_index(None, Some(&tr_outer));
+        let mini_index = get_minimizer_index(tr_outer.iter().map(|(i, r)| (i, *r)), false);
 
         let counter = Mutex::new(0);
 
@@ -1756,7 +1716,7 @@ pub fn map_reads_to_outer_reads(
             tr_options.read1_snpmers = Some(read.snpmers_vec_strand());
             let mini = read.minimizers_vec_strand();
             let mini_anchors =
-                find_exact_matches_with_full_index(&mini, &mini_index, None, Some(&tr_outer));
+                find_exact_matches_with_full_index(&mini, &mini_index);
             drop(mini);
             let mut unitig_hits: Vec<TwinOverlap> = vec![];
             *counter.lock().unwrap() += 1;
@@ -1981,19 +1941,7 @@ pub fn map_to_dereplicate(
         .sum::<f64>()
         / tr_unitigs.len() as f64;
     log::info!("Initializing index for dereplication. {} unitigs with mean length {:.2} pass abundance thresholds.", tr_unitigs.len(), mean_length);
-    let mini_index_std_derep;
-    let mini_index_mph_derep;
-    if args.use_mph {
-        mini_index_mph_derep = Some(crate::mphmap::get_minimizer_index_mph(
-            None,
-            Some(&unitigs_to_index),
-        ));
-        mini_index_std_derep = None;
-    } else {
-        mini_index_std_derep = Some(get_minimizer_index(None, Some(&unitigs_to_index)));
-        mini_index_mph_derep = None;
-    }
-    let use_mph_derep = args.use_mph;
+    let mini_index = get_minimizer_index(unitigs_to_index.iter().map(|(i, r)| (i, *r)), args.use_mph);
 
     log::debug!("Built minimizer index");
     log_memory_usage(true, "Mapping unitigs to each other for dereplication...");
@@ -2004,11 +1952,7 @@ pub fn map_to_dereplicate(
         tr_options.retain_chain = true;
 
         let mini = q_unitig.minimizers_vec_strand();
-        let mini_anchors = if use_mph_derep {
-            crate::mphmap::find_exact_matches_with_full_index_mph(&mini, mini_index_mph_derep.as_ref().unwrap())
-        } else {
-            find_exact_matches_with_full_index(&mini, mini_index_std_derep.as_ref().unwrap(), Some(&tr_unitigs), None)
-        };
+        let mini_anchors = find_exact_matches_with_full_index(&mini, &mini_index);
         let mut mini_anchor_sorted_indices = mini_anchors.keys().cloned().collect::<Vec<_>>();
         mini_anchor_sorted_indices.sort_by_key(|x| mini_anchors[x].anchors.len());
         mini_anchor_sorted_indices.reverse();
@@ -2202,20 +2146,8 @@ pub fn map_reads_to_unitigs(
             key_chunk.iter().map(|k| (*k, &tr_unitigs[k])).collect();
         let counter = Mutex::new(0_usize);
 
-        // Build minimizer index — either standard FxHashMap or MPHF.
-        let mini_index_std;
-        let mini_index_mph;
-        let use_mph = args.use_mph;
-        if use_mph {
-            mini_index_mph = Some(crate::mphmap::get_minimizer_index_mph(
-                None,
-                Some(&tr_chunk),
-            ));
-            mini_index_std = None;
-        } else {
-            mini_index_std = Some(get_minimizer_index(None, Some(&tr_chunk)));
-            mini_index_mph = None;
-        }
+        let mini_index =
+            get_minimizer_index(tr_chunk.iter().map(|(i, r)| (i, *r)), args.use_mph);
 
         log_memory_usage(
             true,
@@ -2236,11 +2168,7 @@ pub fn map_reads_to_unitigs(
         tr_options.maximal_only = true;
 
         let mini = read.minimizers_vec_strand();
-        let mini_anchors = if use_mph {
-            crate::mphmap::find_exact_matches_with_full_index_mph(&mini, mini_index_mph.as_ref().unwrap())
-        } else {
-            find_exact_matches_with_full_index(&mini, mini_index_std.as_ref().unwrap(), None, None)
-        };
+        let mini_anchors = find_exact_matches_with_full_index(&mini, &mini_index);
         let mut unitig_hits = vec![];
 
         for (contig_id, anchors) in mini_anchors.iter() {

@@ -816,18 +816,14 @@ pub fn split_kmer_mid(string: &[u8], qualities: Option<&[u8]>, k: usize, buf: &m
     let _split_mask_extract = !split_mask;
     let len = string.len();
     let mid_k = k / 2;
-    let mut positions_to_skip = FxHashSet::default();
+    let mut mid_base_qualities = None;
     if let Some(qualities) = qualities {
         //Ensure that not all qualities are the same value. If they are, possibly it is an old pacbio run... ignore them
         let mut q_iter = qualities.iter();
         let first_q = q_iter.next().unwrap();
         if !q_iter.all(|q| q == first_q) {
-            for i in marker_k - 1..qualities.len() {
-                let mid_pos = i + 1 + mid_k - k;
-                if qualities[mid_pos] - 33 < MID_BASE_THRESHOLD_INITIAL {
-                    positions_to_skip.insert(i);
-                }
-            }
+            // The middle base of the k-mer ending at i is at i + 1 + mid_k - k.
+            mid_base_qualities = Some(&qualities[mid_k..]);
         }
     }
 
@@ -861,8 +857,10 @@ pub fn split_kmer_mid(string: &[u8], qualities: Option<&[u8]>, k: usize, buf: &m
         }
 
         // Skip low-identity mid bases
-        if positions_to_skip.contains(&i) {
-            continue;
+        if let Some(mid_qualities) = mid_base_qualities {
+            if mid_qualities[i + 1 - k] - 33 < MID_BASE_THRESHOLD_INITIAL {
+                continue;
+            }
         }
 
         let canonical_marker = split_f < split_r;

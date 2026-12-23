@@ -822,10 +822,10 @@ pub fn get_overlaps_outer_reads_twin(
             .iter()
             .map(|x| (*x, &twin_reads[*x]))
             .collect::<FxHashMap<_, _>>();
-        let inverted_index = get_minimizer_index(None, Some(&outer_twin_reads_batch));
+        let inverted_index = get_minimizer_index(outer_twin_reads_batch.iter().map(|(i, r)| (i, *r)), false);
         outer_read_indices.into_par_iter().for_each(|&i| {
             let read = &twin_reads[i];
-            let mini_anchors = find_exact_matches_with_full_index(&read.minimizers_vec_strand(), &inverted_index, None, Some(&outer_twin_reads_batch));
+            let mini_anchors = find_exact_matches_with_full_index(&read.minimizers_vec_strand(), &inverted_index);
 
             let comparison_options = CompareTwinReadOptions{
                 compare_snpmers: true,

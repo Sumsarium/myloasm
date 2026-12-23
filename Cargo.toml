@@ -44,7 +44,6 @@ wide = "=0.7.33"
 block-aligner = { version = "0.5" }
 clap-markdown = { git = "https://github.com/bluenote-1577/clap-markdown.git" }
 minimum_redundancy = "0.3.3"
-boomphf = "0.6.0"
 
 [features]
 default = ["avx2"]

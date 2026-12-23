@@ -305,14 +305,9 @@ struct CountFrequencies {
 }
 
 impl CountFrequencies {
-    fn new(counts: impl Iterator<Item = u32>) -> Self {
-        let mut freq: FxHashMap<u32, u64> = FxHashMap::default();
-        let mut n_total = 0usize;
-        for c in counts {
-            *freq.entry(c).or_insert(0) += 1;
-            n_total += 1;
-        }
-        let mut sorted: Vec<(u32, u64)> = freq.into_iter().collect();
+    fn new(freqs: FxHashMap<u32, u64>) -> Self {
+        let n_total = freqs.values().sum::<u64>() as usize;
+        let mut sorted: Vec<(u32, u64)> = freqs.into_iter().collect();
         sorted.sort_unstable();
         CountFrequencies { sorted, n_total }
     }
@@ -432,225 +427,167 @@ fn write_kmer_count_histogram(freqs: &CountFrequencies, high_freq_thresh: u32, a
     }
 }
 
-pub fn get_snpmers_inplace_sort(
-    mut big_kmer_map: Vec<(Kmer64, [u32; 2])>,
-    k: usize,
-    args: &Cli,
-) -> KmerGlobalInfo {
-    assert!(!USE_SOLID_KMERS);
+/// SNPmer detection from the k-mer count table, which may be added in several parts as long as
+/// k-mers that differ only in their middle base are in the same part.
+#[derive(Default)]
+pub struct SnpmerFinder {
+    snpmers: Vec<SnpmerInfo>,
+    count_freqs: FxHashMap<u32, u64>,
+    /// K-mers that are frequent enough to be above any high-frequency threshold.
+    frequent_kmers: Vec<(Kmer64, u32)>,
+}
 
-    log::debug!(
-        "Number of k-mers passing thresholds: {}",
-        big_kmer_map.len()
-    );
-    let high_freq_kmers = Arc::new(Mutex::new(HashSet::default()));
-    let paths_to_files = args
-        .input_files
-        .iter()
-        .map(|x| std::fs::canonicalize(Path::new(x).to_path_buf()).unwrap())
-        .collect::<Vec<_>>();
+/// Lower bound of the high-frequency k-mer threshold.
+const MIN_HIGH_FREQ_THRESH: u32 = 100;
 
-    let count_freqs = CountFrequencies::new(big_kmer_map.iter().map(|p| p.1[0] + p.1[1]));
-    if count_freqs.n_total == 0 {
-        log::error!("No k-mers found. Exiting.");
-        std::process::exit(1);
-    }
+impl SnpmerFinder {
+    /// Adds k-mers that passed the count thresholds, with their counts per strand.
+    pub fn add(&mut self, mut kmers: Vec<(Kmer64, [u32; 2])>, args: &Cli) {
+        assert!(!USE_SOLID_KMERS);
+        let k = args.kmer_size;
+        log::debug!("Number of k-mers passing thresholds: {}", kmers.len());
 
-    let high_freq_thresh = count_freqs
-        .nth(count_freqs.n_total - (count_freqs.n_total / args.high_freq_kmer_threshold) - 1)
-        .max(100);
-    log::debug!("High frequency k-mer threshold: {}", high_freq_thresh);
-    write_kmer_count_histogram(&count_freqs, high_freq_thresh, args);
-    drop(count_freqs);
-
-    log::info!("Finding snpmers...");
-    //big_kmer_map.par_sort_unstable_by_key(|x| retrieve_masked_kmer(x.0, k));
-    big_kmer_map.par_sort_unstable_by_key(|x| split_kmer(x.0, k));
-
-    log::trace!("Finished parallel sort");
-
-    let (mut tx, rx) = spmc::channel();
-    let high_freq_kmers_arc = Arc::clone(&high_freq_kmers);
-    thread::spawn(move || {
-        let mut current_split_kmer = None;
-        let mut kmer_pairs = vec![];
-        for pair in big_kmer_map.into_iter() {
-            let counts = pair.1;
-
-            if counts[0] + counts[1] > high_freq_thresh {
-                high_freq_kmers_arc
-                    .lock()
-                    .unwrap()
-                    .insert(Kmer48::from_u64(pair.0));
-            }
-
-            if counts[0] == 0 || counts[1] == 0 {
-                continue;
-            }
-
-            let kmer = pair.0;
-            let split_kmer = retrieve_masked_kmer(kmer, k);
-
-            if current_split_kmer != Some(split_kmer) {
-                if kmer_pairs.len() > 1 {
-                    tx.send(kmer_pairs).unwrap();
-                }
-                kmer_pairs = vec![];
-                current_split_kmer = Some(split_kmer);
-            }
-            kmer_pairs.push(pair);
-        }
-
-        if kmer_pairs.len() > 1 {
-            tx.send(kmer_pairs).unwrap();
-        }
-    });
-
-    utils::log_memory_usage(false, "Memory usage during snpmer detection");
-
-    if args.no_snpmers {
-        log::info!("Skipping snpmer detection.");
-        return KmerGlobalInfo {
-            snpmer_info: vec![],
-            solid_kmers: HashSet::default(),
-            high_freq_kmers: Arc::try_unwrap(high_freq_kmers)
-                .unwrap()
-                .into_inner()
-                .unwrap(),
-            use_solid_kmers: USE_SOLID_KMERS,
-            high_freq_thresh: high_freq_thresh as f64,
-            read_files: paths_to_files,
-        };
-    }
-
-    let potential_snps = Arc::new(Mutex::new(0));
-    let snpmers = Arc::new(Mutex::new(vec![]));
-
-    let mut handles = Vec::new();
-    let k = args.kmer_size;
-
-    for _ in 0..args.threads {
-        let rx = rx.clone();
-        let potential_snps = Arc::clone(&potential_snps);
-        let snpmers = Arc::clone(&snpmers);
-        handles.push(thread::spawn(move || {
-            loop {
-                match rx.recv() {
-                    Ok(msg) => {
-                        // SNPmers (not split) and counts
-                        let mut pairsvec = msg;
-                        pairsvec.sort_unstable_by(|a, b| (b.1[0] + b.1[1]).cmp(&(a.1[0] + a.1[1])));
-                        let n = pairsvec[0].1[0] + pairsvec[0].1[1];
-                        let succ = pairsvec[1].1[0] + pairsvec[1].1[1];
-                        let right_p_val_thresh1 =
-                            twin_graph::binomial_test(n as u64, succ as u64, 0.025);
-                        let right_p_val_thresh2 =
-                            twin_graph::binomial_test(n as u64, succ as u64, 0.050);
-                        let cond1 = right_p_val_thresh1 > 0.05;
-                        let cond2 = right_p_val_thresh2 > 0.05 && k < 5;
-
-                        if cond1 || cond2 {
-                            if log::log_enabled!(log::Level::Trace) {
-                                let snpmer1 = pairsvec[0].0;
-                                let snpmer2 = pairsvec[1].0;
-                                log::trace!(
-                                    "NOT SNPMER BINOMIAL {} {} c:{:?} c:{:?}",
-                                    decode_kmer64(snpmer1, k as u8),
-                                    decode_kmer64(snpmer2, k as u8),
-                                    pairsvec[0].1,
-                                    pairsvec[1].1
-                                );
-                            }
-                            continue;
-                        }
-
-                        let a = pairsvec[0].1[0];
-                        let b = pairsvec[1].1[0];
-                        let c = pairsvec[0].1[1];
-                        let d = pairsvec[1].1[1];
-                        let contingency_table = [a.max(c), b.max(d), c.min(a), d.min(b)];
-                        let p_value = fishers_exact(&contingency_table).unwrap().two_tail_pvalue;
-                        let odds;
-                        if contingency_table[0] == 0
-                            || contingency_table[1] == 0
-                            || contingency_table[2] == 0
-                            || contingency_table[3] == 0
-                        {
-                            odds = 0.0;
-                        } else {
-                            odds = (contingency_table[0] as f64 * contingency_table[3] as f64)
-                                / (contingency_table[1] as f64 * contingency_table[2] as f64);
-                        }
-                        if odds == 0. {
-                            continue;
-                        }
-
-                        //Is snpmer
-                        if p_value > 0.005 || (odds < 1.5 && odds > 1. / 1.5) {
-                            let splitmer = retrieve_masked_kmer(pairsvec[0].0, k);
-                            let mid_bases = pairsvec
-                                .iter()
-                                .map(|x| split_kmer(x.0, k).1)
-                                .collect::<Vec<_>>();
-                            let snpmer = SnpmerInfo {
-                                split_kmer: splitmer,
-                                mid_bases: [mid_bases[0] as u8, mid_bases[1] as u8],
-                                counts: [
-                                    pairsvec[0].1[0] + pairsvec[0].1[1],
-                                    pairsvec[1].1[0] + pairsvec[1].1[1],
-                                ],
-                            };
-                            snpmers.lock().unwrap().push(snpmer);
-
-                            let snpmer1 = splitmer as u64 | ((mid_bases[0] as u64) << (k - 1));
-                            let snpmer2 = splitmer as u64 | ((mid_bases[1] as u64) << (k - 1));
-                            log::trace!(
-                                "{} c:{:?} {} c:{:?}, p:{}, odds:{}",
-                                decode_kmer64(snpmer1, k as u8),
-                                pairsvec[0].1,
-                                decode_kmer64(snpmer2, k as u8),
-                                pairsvec[1].1,
-                                p_value,
-                                odds
-                            );
-                            *potential_snps.lock().unwrap() += 1;
-                        } else {
-                            log::trace!(
-                                "NOT SNPMER c:{:?} c:{:?}, p:{}, odds:{}",
-                                pairsvec[0].1,
-                                pairsvec[1].1,
-                                p_value,
-                                odds
-                            );
-                        }
-                    }
-                    Err(_) => {
-                        // When sender is dropped, recv will return an Err, and we can break the loop
-                        break;
+        const CHUNK: usize = 1 << 20;
+        let parts: Vec<_> = kmers
+            .par_chunks(CHUNK)
+            .map(|chunk| {
+                let mut freqs: FxHashMap<u32, u64> = FxHashMap::default();
+                let mut frequent = vec![];
+                for (kmer, counts) in chunk {
+                    let count = counts[0] + counts[1];
+                    *freqs.entry(count).or_insert(0) += 1;
+                    if count > MIN_HIGH_FREQ_THRESH {
+                        frequent.push((*kmer, count));
                     }
                 }
+                (freqs, frequent)
+            })
+            .collect();
+        for (freqs, mut frequent) in parts {
+            for (count, n) in freqs {
+                *self.count_freqs.entry(count).or_insert(0) += n;
             }
+            self.frequent_kmers.append(&mut frequent);
+        }
+        if args.no_snpmers {
+            return;
+        }
+
+        log::info!("Finding snpmers...");
+        kmers.par_sort_unstable_by_key(|x| split_kmer(x.0, k));
+        utils::log_memory_usage(false, "Memory usage during snpmer detection");
+
+        // Cut the sorted k-mers into pieces without separating the alleles of a split k-mer.
+        let masked = |i: usize| retrieve_masked_kmer(kmers[i].0, k);
+        let mut cuts = vec![0];
+        while *cuts.last().unwrap() < kmers.len() {
+            let mut end = (cuts.last().unwrap() + CHUNK).min(kmers.len());
+            while end < kmers.len() && masked(end) == masked(end - 1) {
+                end += 1;
+            }
+            cuts.push(end);
+        }
+        self.snpmers.par_extend(cuts.par_windows(2).flat_map_iter(|cut| {
+            let mut alleles: Vec<(Kmer64, [u32; 2])> = vec![];
+            kmers[cut[0]..cut[1]]
+                .chunk_by(|a, b| retrieve_masked_kmer(a.0, k) == retrieve_masked_kmer(b.0, k))
+                .filter_map(|group| {
+                    alleles.clear();
+                    alleles.extend(group.iter().filter(|x| x.1[0] > 0 && x.1[1] > 0));
+                    if alleles.len() > 1 {
+                        snpmer_from_alleles(&mut alleles, k)
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
         }));
     }
 
-    for handle in handles {
-        handle.join().unwrap();
+    pub fn finish(mut self, args: &Cli) -> KmerGlobalInfo {
+        let count_freqs = CountFrequencies::new(self.count_freqs);
+        if count_freqs.n_total == 0 {
+            log::error!("No k-mers found. Exiting.");
+            std::process::exit(1);
+        }
+        let high_freq_thresh = count_freqs
+            .nth(count_freqs.n_total - (count_freqs.n_total / args.high_freq_kmer_threshold) - 1)
+            .max(MIN_HIGH_FREQ_THRESH);
+        log::debug!("High frequency k-mer threshold: {}", high_freq_thresh);
+        write_kmer_count_histogram(&count_freqs, high_freq_thresh, args);
+
+        if args.no_snpmers {
+            log::info!("Skipping snpmer detection.");
+        }
+        self.snpmers.sort();
+        log::debug!("Number of snpmers: {}. ", self.snpmers.len());
+        KmerGlobalInfo {
+            snpmer_info: self.snpmers,
+            solid_kmers: HashSet::default(),
+            high_freq_kmers: self
+                .frequent_kmers
+                .into_iter()
+                .filter(|&(_, count)| count > high_freq_thresh)
+                .map(|(kmer, _)| Kmer48::from_u64(kmer))
+                .collect(),
+            use_solid_kmers: USE_SOLID_KMERS,
+            high_freq_thresh: high_freq_thresh as f64,
+            read_files: args
+                .input_files
+                .iter()
+                .map(|x| std::fs::canonicalize(Path::new(x)).unwrap())
+                .collect(),
+        }
+    }
+}
+
+/// Decides whether the two most frequent of `alleles` (k-mers equal but for their middle base,
+/// at least two, with their counts per strand) form a SNPmer.
+fn snpmer_from_alleles(alleles: &mut [(Kmer64, [u32; 2])], k: usize) -> Option<SnpmerInfo> {
+    alleles.sort_unstable_by(|a, b| (b.1[0] + b.1[1]).cmp(&(a.1[0] + a.1[1])));
+    let trace = |verdict: &str| {
+        if log::log_enabled!(log::Level::Trace) {
+            log::trace!(
+                "{} {} {} c:{:?} c:{:?}",
+                verdict,
+                decode_kmer64(alleles[0].0, k as u8),
+                decode_kmer64(alleles[1].0, k as u8),
+                alleles[0].1,
+                alleles[1].1
+            );
+        }
+    };
+    let n = alleles[0].1[0] + alleles[0].1[1];
+    let succ = alleles[1].1[0] + alleles[1].1[1];
+    let cond1 = twin_graph::binomial_test(n as u64, succ as u64, 0.025) > 0.05;
+    let cond2 = k < 5 && twin_graph::binomial_test(n as u64, succ as u64, 0.050) > 0.05;
+    if cond1 || cond2 {
+        trace("NOT SNPMER BINOMIAL");
+        return None;
     }
 
-    let mut snpmers = Arc::try_unwrap(snpmers).unwrap().into_inner().unwrap();
-    snpmers.sort();
-    log::debug!("Number of snpmers: {}. ", potential_snps.lock().unwrap());
-    return KmerGlobalInfo {
-        snpmer_info: snpmers,
-        solid_kmers: HashSet::default(),
-        high_freq_kmers: Arc::try_unwrap(high_freq_kmers)
-            .unwrap()
-            .into_inner()
-            .unwrap(),
-        use_solid_kmers: USE_SOLID_KMERS,
-        high_freq_thresh: high_freq_thresh as f64,
-        read_files: paths_to_files,
-    };
+    let [a, c] = alleles[0].1;
+    let [b, d] = alleles[1].1;
+    let contingency_table = [a.max(c), b.max(d), c.min(a), d.min(b)];
+    if contingency_table.contains(&0) {
+        return None;
+    }
+    let p_value = fishers_exact(&contingency_table).unwrap().two_tail_pvalue;
+    let odds = (contingency_table[0] as f64 * contingency_table[3] as f64)
+        / (contingency_table[1] as f64 * contingency_table[2] as f64);
+    if p_value > 0.005 || (odds < 1.5 && odds > 1. / 1.5) {
+        trace("SNPMER");
+        let (masked, mid1) = split_kmer(alleles[0].0, k);
+        let (_, mid2) = split_kmer(alleles[1].0, k);
+        Some(SnpmerInfo {
+            split_kmer: masked,
+            mid_bases: [mid1, mid2],
+            counts: [n, succ],
+        })
+    } else {
+        trace("NOT SNPMER");
+        None
+    }
 }
 
 pub fn get_snpmers(big_kmer_map: Vec<(Kmer64, [u32; 2])>, k: usize, args: &Cli) -> KmerGlobalInfo {

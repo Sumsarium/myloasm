@@ -11,6 +11,7 @@
 //! Counts stay exact: a counter that reaches `u16::MAX` stays there and further increments
 //! go to a small overflow map, which is added back when the counts are read.
 
+use crate::minimizer_index::prefetch;
 use fxhash::FxHashMap;
 
 /// Keys are k-mers of at most 23 bases (46 bits), so this value never occurs as a key.
@@ -68,12 +69,18 @@ struct SubTable {
 }
 
 impl SubTable {
+    /// Where probing for a k-mer with hash `h` starts in a table of `n` slots.
+    #[inline]
+    fn home(h: u64, n: usize) -> usize {
+        ((h as u32 as u64 * n as u64) >> 32) as usize
+    }
+
     /// Index of `key`'s slot (true) or of the empty slot where it would go (false).
     /// Requires a non-empty slot array with at least one empty slot.
     #[inline]
     fn probe(&self, key: [u8; 6], h: u64) -> (usize, bool) {
         let n = self.slots.len();
-        let mut i = (((h as u32) as u64 * n as u64) >> 32) as usize;
+        let mut i = Self::home(h, n);
         loop {
             let slot_key = self.slots[i].key;
             if slot_key == key {
@@ -164,6 +171,14 @@ impl SplitKmerCountTable {
         } else {
             self.overflow.entry(kmer).or_insert([0, 0])[strand] += 1;
         }
+    }
+
+    /// Fetches the memory a lookup of `kmer` will need.
+    #[inline]
+    pub fn prefetch(&self, kmer: u64) {
+        let (_, h, sub) = Self::locate(kmer);
+        let slots = &self.subs[sub].slots;
+        prefetch(slots, SubTable::home(h, slots.len()));
     }
 
     /// Adds `kmer` with zero counts if it is not present yet.

@@ -463,25 +463,32 @@ fn get_kmers_and_snpmers(args: &cli::Cli, output_dir: &PathBuf) -> types::KmerGl
         log::info!("Loaded snpmer info from file.");
     } else {
         let start = Instant::now();
-        let big_kmer_map = if let Some(db) = &args.kmc_stranded_db {
+        let mut snpmer_finder = kmer_comp::SnpmerFinder::default();
+        if let Some(db) = &args.kmc_stranded_db {
             log::info!("Using precomputed k-mer count database at {}", db);
-            kmc::load::split_kmers_from_db(Path::new(db), args.kmer_size)
-                .unwrap_or_else(exit_with_error)
+            let kmers = kmc::load::split_kmers_from_db(Path::new(db), args.kmer_size)
+                .unwrap_or_else(exit_with_error);
+            snpmer_finder.add(kmers, args);
         } else if args.kmc {
-            kmc::split_kmers_via_disk_count(args, output_dir).unwrap_or_else(exit_with_error)
+            let kmers =
+                kmc::split_kmers_via_disk_count(args, output_dir).unwrap_or_else(exit_with_error);
+            snpmer_finder.add(kmers, args);
         } else {
-            seq_parse::read_to_split_kmers(args.kmer_size, args.threads, args)
-        };
+            let plan = seq_parse::CountingPlan::new(args);
+            for group in 0..plan.num_groups {
+                let kmers = seq_parse::count_split_kmers(
+                    args.kmer_size,
+                    args.threads,
+                    args,
+                    &plan,
+                    group,
+                );
+                snpmer_finder.add(kmers, args);
+            }
+        }
+        kmer_info = snpmer_finder.finish(args);
         log::info!(
-            "Time elapsed in for counting k-mers is: {:?}",
-            start.elapsed()
-        );
-
-        let start = Instant::now();
-        //kmer_info = kmer_comp::get_snpmers(big_kmer_map, args.kmer_size, &args);
-        kmer_info = kmer_comp::get_snpmers_inplace_sort(big_kmer_map, args.kmer_size, &args);
-        log::info!(
-            "Time elapsed in for parsing snpmers is: {:?}",
+            "Time elapsed in for counting k-mers and parsing snpmers is: {:?}",
             start.elapsed()
         );
 

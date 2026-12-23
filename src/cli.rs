@@ -64,7 +64,8 @@ pub struct Cli {
     #[arg(long, default_value_t = true, help_heading = CLI_HEADINGS[1], hide = true)]
     pub dfs_back_search: bool,
 
-    /// Use a minimal perfect hash map for the minimizer index (experimental).
+    /// Filter frequent minimizers of contigs in three separate groups (named after the minimal
+    /// perfect hash index that used to do this).
     #[arg(long, default_value_t = true, help_heading = CLI_HEADINGS[1], hide = true)]
     pub use_mph: bool,
 
@@ -79,6 +80,10 @@ pub struct Cli {
     /// Bloom filter size in GB. Increase for massive datasets if initial k-mer counting is a bottleneck (default: automatic estimation)
     #[arg(short, long, help_heading = CLI_HEADINGS[1])]
     pub bloom_filter_size: Option<f64>,
+
+    /// Count k-mers in this many groups, one after another. More groups need less memory but read the input more often; the result is the same (0: automatic, 1 per 25 Gbp)
+    #[arg(long, default_value_t = 0, help_heading = CLI_HEADINGS[1])]
+    pub kmer_groups: usize,
 
     /// More aggressive filtering of low-abundance k-mers. May save some memory, but lead to non-deterministic results.
     #[arg(long, help_heading = CLI_HEADINGS[1])]
