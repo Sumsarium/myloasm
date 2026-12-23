@@ -3,27 +3,58 @@
 ## About this fork
 
 This is a fork of [bluenote-1577/myloasm](https://github.com/bluenote-1577/myloasm) focused on
-speed, memory use and optional GPU support. The algorithm and defaults are unchanged: without
-`--gpu-polish`, assemblies are byte-identical to upstream on our test data.
+speed and memory use, with optional GPU polishing. It is called **Myloasm rwo** below, and is based
+on Myloasm v. 0.7.1. The algorithm and defaults are unchanged: without `--gpu-polish`, the primary
+assemblies were byte-identical to v. 0.7.1 on every dataset where both versions finished.
 
-- **Less memory:** peak RAM is 3.4–5x lower, mainly from a compact k-mer count table, a compact
-  containment index and bounded read queues (these grew with input size before). The bloom filter
-  size estimate is also fixed for runs with many input files.
-- **Faster on CPU:** about 12–15% shorter wall time (parallel containment index, faster k-mer
-  matching, concurrent polishing of contigs).
-- **Optional GPU polishing:** `--gpu-polish` runs most polishing on an NVIDIA GPU with GenomeWorks
-  cudapoa. The consensus differs slightly from the CPU's abPOA (k-mer QV 30.46 vs 30.49 and
-  36.57 vs 36.68 on two test sets). See [gpu/README.md](gpu/README.md).
+### What we changed
+
+- **K-mer counting:** a compact count table, and a filter that skips k-mers that can't pass the
+  count thresholds. Large inputs are counted in several groups, one after another, to save memory.
+  The number of groups is chosen automatically (one per 25 Gbp) or set with `--kmer-groups`. The
+  result is the same for any number.
+- **Read mapping and overlaps:** the minimizer index is now a set of flat sorted arrays instead of
+  a hash map, which takes much less memory and is built in parallel. The index for finding contained
+  reads is also compact and built in parallel.
+- **Graph cleaning:** unitigs that did not change are no longer rebuilt in every cleaning round, and
+  most of the remaining work runs in parallel. So does the search for small circular contigs.
+- **Polishing:** contigs are polished concurrently.
+- **Smaller fixes:** bounded read queues, and a corrected bloom filter size for runs with many input
+  files.
+- **Optional GPU polishing:** `--gpu-polish` runs most of the polishing on an NVIDIA GPU with
+  GenomeWorks cudapoa. Its consensus differs slightly from the CPU's (k-mer QV 30.46 vs 30.49 and
+  36.57 vs 36.68 on two test sets). It has not been re-tested since the latest k-mer counting,
+  index and graph changes. See [gpu/README.md](gpu/README.md).
 - **Easy install:** `conda/install.sh` (add `--gpu` for GPU) builds everything in a conda
   environment; see [Building from source with conda](#building-from-source-with-conda).
 
-| Simulated data, 12 threads, RTX 3060 Ti | upstream | this fork | this fork, `--gpu-polish` |
-|---|---|---|---|
-| 224 Mbp, 22 genomes: time / peak RAM | 54.0 s / 2.68 GB | 47.5 s / 0.65 GB | 39.6 s / 1.93 GB |
-| 185 Mbp, 160 replicons: time / peak RAM | 42.7 s / 2.40 GB | 36.5 s / 0.46 GB | 29.5 s / 1.94 GB |
+### Benchmarks
 
-These changes have only been tested on simulated datasets up to 409 Mbp, not yet on large real
-datasets.
+All runs used the CPU with 12 threads, one run at a time, on a computer with 130 GB RAM. Memory was
+capped at 120 GB.
+
+**PacBio HiFi soil metagenome** (`--hifi`; random samples of one dataset, one run each)
+
+| Dataset | Version | Time | Peak RAM |
+|---|---|---|---|
+| 7.1 Gbp soil | Myloasm v. 0.7.1 | 48.9 min | 42.7 GB |
+| 7.1 Gbp soil | Myloasm rwo | **14.9 min** | **12.9 GB** |
+| 21.4 Gbp soil | Myloasm v. 0.7.1 | stopped after 27 min | out of memory (over 120 GB) |
+| 21.4 Gbp soil | Myloasm rwo | **74.9 min** | **34.2 GB** |
+
+![Peak RAM on the soil datasets](docs/benchmarks/soil_peak_ram.png)
+
+![Time per step on the soil datasets](docs/benchmarks/soil_time_per_step.png)
+
+**Simulated Nanopore reads** (47 read sets from 10 bacterial genomes)
+
+| Coverage | Read sets | Total time, v. 0.7.1 | Total time, rwo | Median peak RAM, v. 0.7.1 | Median peak RAM, rwo |
+|---|---|---|---|---|---|
+| 200x | 35 | 58.7 min | **31.5 min** | 2.8 GB | **2.4 GB** |
+| 50x | 6 | 2.5 min | **1.6 min** | 2.3 GB | **0.6 GB** |
+| 30x | 6 | 1.6 min | **1.0 min** | 2.3 GB | **0.5 GB** |
+
+Times for v. 0.7.1 are medians of three runs, and those for rwo are single runs.
 
 >[!IMPORTANT]
 > Documentation is hosted at https://myloasm-docs.github.io/.
