@@ -35,7 +35,6 @@ use rust_lapper::Lapper;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -45,7 +44,7 @@ use std::sync::OnceLock;
 use crate::constants::ID_THRESHOLD_ITERS;
 use crate::constants::MAX_GAP_CHAINING;
 
-pub type NodeMap<K, V> = BTreeMap<K, V>;
+pub type NodeMap<V> = crate::node_table::NodeTable<V>;
 pub type Kmer64 = u64;
 pub type Kmer32 = u32;
 pub type KmerHash64 = u64;

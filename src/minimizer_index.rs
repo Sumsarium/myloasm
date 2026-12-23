@@ -31,6 +31,8 @@ const MIN_DIR_BITS: u32 = LOW_BITS - 32;
 const FLUSH_LEN: usize = 256;
 /// Lookups whose memory accesses are overlapped by prefetching.
 const LOOKUP_BATCH: usize = 32;
+/// Indices with at most this many hits are built by the calling thread alone.
+const MAX_HITS_SEQUENTIAL: usize = 50_000;
 /// The frequency filter only applies to indices with more distinct k-mers than this.
 const MIN_KMERS_FOR_FILTER: usize = 500_000;
 
@@ -221,6 +223,15 @@ impl MinimizerIndex {
             "sequence id does not fit the minimizer index"
         );
 
+        let num_hits: usize = reads
+            .par_iter()
+            .with_min_len(1024)
+            .map(|(_, read)| read.minimizer_positions().len())
+            .sum();
+        if num_hits <= MAX_HITS_SEQUENTIAL {
+            return Self::build_sequential(reads, num_hits);
+        }
+
         // Count first, so that every partition is allocated once with its exact size.
         let chunk_len = (reads.len() / (rayon::current_num_threads() * 16)).clamp(1, 4096);
         let counts = reads
@@ -303,6 +314,26 @@ impl MinimizerIndex {
                 Partition::new(&entries, |kmer, count| count < max_counts[group_of(kmer)])
             })
             .collect();
+        MinimizerIndex { parts }
+    }
+
+    /// For few reads, where setting up all partitions for all threads would dominate. The
+    /// frequency filter never applies to so few k-mers.
+    fn build_sequential(reads: &[(usize, &TwinRead)], num_hits: usize) -> Self {
+        const _: () = assert!(MAX_HITS_SEQUENTIAL <= MIN_KMERS_FOR_FILTER);
+        let mut entries = Vec::with_capacity(num_hits);
+        for &(id, read) in reads {
+            for (pos, mini) in read.minimizers_vec_strand() {
+                let mixed = mix(mini.kmer().to_u64());
+                entries.push(Entry::new(mixed, id as u32, pos, mini.strand()));
+            }
+        }
+        entries.sort_unstable_by_key(Entry::value);
+        let mut parts: Vec<Partition> = (0..NUM_PARTS).map(|_| Partition::default()).collect();
+        let part_of = |entry: &Entry| (entry.mixed() >> LOW_BITS) as usize;
+        for part_entries in entries.chunk_by(|a, b| part_of(a) == part_of(b)) {
+            parts[part_of(&part_entries[0])] = Partition::new(part_entries, |_, _| true);
+        }
         MinimizerIndex { parts }
     }
 

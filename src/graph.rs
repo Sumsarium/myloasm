@@ -135,7 +135,7 @@ pub trait GraphEdge {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BidirectedGraph<N, E> {
     //pub nodes: FxHashMap<NodeIndex, N>,
-    pub nodes: NodeMap<NodeIndex, N>,
+    pub nodes: NodeMap<N>,
     pub edges: Vec<Option<E>>,
 }
 
@@ -268,18 +268,18 @@ impl<N: GraphNode + std::fmt::Debug, E: GraphEdge + std::fmt::Debug> BidirectedG
 
     pub fn find_non_branching_paths(&self) -> Vec<(Vec<NodeIndex>, Vec<EdgeIndex>)> {
         let mut paths = Vec::new();
-        let mut visited_nodes = FxHashSet::default();
+        let mut visited_nodes = vec![false; self.nodes.id_bound()];
 
         // Start from each potential unitig endpoint
-        for (&start_node, _) in &self.nodes {
+        for &start_node in self.nodes.keys() {
             // Skip if we've already processed this node
-            if visited_nodes.contains(&start_node) {
+            if visited_nodes[start_node] {
                 continue;
             }
 
             // Start a new path if this is an endpoint or branch point
             let mut path_both = [(vec![], vec![]), (vec![], vec![])];
-            visited_nodes.insert(start_node);
+            visited_nodes[start_node] = true;
 
             let edges_to_search = self.traverse_inout_nonbranch(start_node, None);
 
@@ -291,7 +291,7 @@ impl<N: GraphNode + std::fmt::Debug, E: GraphEdge + std::fmt::Debug> BidirectedG
                 loop {
                     let edge = self.edges.get(curr_edge).unwrap().as_ref().unwrap();
                     let next_node = edge.other_node(prev_node.unwrap());
-                    if visited_nodes.contains(&next_node) {
+                    if visited_nodes[next_node] {
                         path_both[i] = (current_path, current_edges);
                         break;
                     }
@@ -299,7 +299,7 @@ impl<N: GraphNode + std::fmt::Debug, E: GraphEdge + std::fmt::Debug> BidirectedG
                     if self.valid_unitig_connection(prev_node.unwrap(), next_node, orientation) {
                         current_edges.push(curr_edge);
                         current_path.push(next_node);
-                        visited_nodes.insert(next_node);
+                        visited_nodes[next_node] = true;
                         let current_node = next_node;
                         let next = self.traverse_inout_nonbranch(current_node, prev_node);
                         if next.len() != 1 {

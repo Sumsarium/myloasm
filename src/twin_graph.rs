@@ -1256,7 +1256,7 @@ pub fn read_graph_from_overlaps_twin(
     temp_dir: Option<&PathBuf>,
     args: &Cli,
 ) -> OverlapTwinGraph {
-    let mut nodes = NodeMap::default();
+    let mut nodes: NodeMap<ReadData> = NodeMap::default();
     let mut edges = vec![];
 
     for overlap in overlaps {
@@ -1292,7 +1292,7 @@ pub fn read_graph_from_overlaps_twin(
         edges.push(Some(new_read_overlap));
         let ind = edges.len() - 1;
         {
-            let rd1 = nodes.entry(i).or_insert(ReadData::default());
+            let rd1 = nodes.get_or_insert_default(i);
             rd1.index = i;
             if overlap.forward1 {
                 rd1.out_edges.push(ind)
@@ -1303,7 +1303,7 @@ pub fn read_graph_from_overlaps_twin(
             rd1.read_id = twin_reads[i].id.clone();
         }
         {
-            let rd2 = nodes.entry(j).or_insert(ReadData::default());
+            let rd2 = nodes.get_or_insert_default(j);
             rd2.index = j;
             if overlap.forward2 {
                 rd2.in_edges.push(ind)
@@ -1328,7 +1328,7 @@ pub fn read_graph_from_overlaps_twin(
                 if twin_reads[i].base_length < args.min_ol * 3 / 2 {
                     continue;
                 }
-                let rd = nodes.entry(i).or_insert(ReadData::default());
+                let rd = nodes.get_or_insert_default(i);
                 rd.index = i;
                 rd.base_length = twin_reads[i].base_length;
                 rd.read_id = twin_reads[i].id.clone();
@@ -1979,7 +1979,7 @@ mod tests {
     }
 
     fn mock_graph_from_edges(edge_list: Vec<MockEdge>) -> OverlapTwinGraph {
-        let mut nodes = NodeMap::default();
+        let mut nodes: NodeMap<ReadData> = NodeMap::default();
         let mut edges = vec![];
 
         for edge in edge_list {
@@ -2013,7 +2013,7 @@ mod tests {
             let ind = edges.len() - 1;
             {
                 let nodes_len = nodes.len();
-                let rd1 = nodes.entry(edge.i).or_insert(ReadData::default());
+                let rd1 = nodes.get_or_insert_default(edge.i);
                 rd1.base_length = 3000;
                 rd1.read_id = nodes_len.to_string();
                 rd1.index = edge.i;
@@ -2025,7 +2025,7 @@ mod tests {
             }
             {
                 let nodes_len = nodes.len();
-                let rd2 = nodes.entry(edge.j).or_insert(ReadData::default());
+                let rd2 = nodes.get_or_insert_default(edge.j);
                 rd2.index = edge.j;
                 rd2.read_id = nodes_len.to_string();
                 rd2.base_length = 3000;

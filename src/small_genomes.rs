@@ -5,6 +5,7 @@ use crate::types;
 use crate::types::*;
 use crate::unitig;
 use fxhash::FxHashMap;
+use rayon::prelude::*;
 use std::path::PathBuf;
 
 pub fn two_cycle_retrieval(
@@ -34,7 +35,12 @@ pub fn two_cycle_retrieval(
     let mut nodes_to_remove = vec![];
     let mut good_cycles: Vec<Vec<OverlapConfig>> = vec![];
 
-    for component in component_to_nodes_map.values() {
+    let mut relaxed_args = args.clone();
+    relaxed_args.min_ol = args.min_ol / 2;
+
+    let components = component_to_nodes_map.values().collect::<Vec<_>>();
+    let find_good_cycles = |component: &Vec<NodeIndex>| -> Vec<Vec<OverlapConfig>> {
+        let mut good_cycles = vec![];
         let mut read_ids = vec![];
 
         //Extract reads
@@ -52,13 +58,11 @@ pub fn two_cycle_retrieval(
         );
 
         if read_ids.len() == 1 {
-            continue;
+            return good_cycles;
         }
 
         //Extract overlaps over the component
         // let file_pathbuf = format!("temp/{}.small_circular", component[0]);
-        let mut relaxed_args = args.clone();
-        relaxed_args.min_ol = args.min_ol / 2;
         let component_overlaps = twin_graph::get_overlaps_outer_reads_twin(
             &twin_reads,
             &read_ids,
@@ -102,7 +106,7 @@ pub fn two_cycle_retrieval(
         }
 
         if two_cycles.is_empty() {
-            continue;
+            return good_cycles;
         }
 
         let mut cycle_stats = vec![];
@@ -182,8 +186,19 @@ pub fn two_cycle_retrieval(
             good_cycles.push(cycle_stats[optimal_index.unwrap()].1.clone());
         }
 
-        if !good_cycles.is_empty() {
-            nodes_to_remove.extend(component.iter().map(|x| *x));
+        good_cycles
+    };
+
+    // In parallel over the components, collected in order.
+    let cycles_per_component = components
+        .par_iter()
+        .with_max_len(16)
+        .map(|component| find_good_cycles(component))
+        .collect::<Vec<_>>();
+    for (component, cycles) in components.iter().zip(cycles_per_component) {
+        if !cycles.is_empty() {
+            nodes_to_remove.extend(component.iter().copied());
+            good_cycles.extend(cycles);
         }
     }
 

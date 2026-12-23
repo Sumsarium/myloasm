@@ -311,87 +311,12 @@ impl UnitigGraph {
             edges: Vec::new(),
         };
 
-        let mut old_nodes_to_new_nodes = FxHashMap::default();
+        // New id and orientation of each old unitig
+        let mut new_position = vec![(usize::MAX, true); self.nodes.id_bound()];
         let mut old_terminal_edges: FxHashSet<NodeIndex> = FxHashSet::default();
-        let mut old_nodes_new_ori: FxHashMap<NodeIndex, bool> = FxHashMap::default();
         let unitig_nbp = self.find_non_branching_paths();
+        let mut new_nodes: Vec<Box<UnitigNode>> = Vec::with_capacity(unitig_nbp.len());
         for (nodepath, edgepath) in unitig_nbp {
-            // let node_id_path = nodepath
-            //     .iter()
-            //     .map(|&node_ind| self.nodes[&node_ind].read_indices_ori[0].0)
-            //     .collect::<Vec<_>>();
-            //eprintln!("Unitig path: {:?}, edgepath {:?}", node_id_path, edgepath);
-            //eprintln!("First unit in len {:?} out len {:?} | last unit in len {:?} out len {:?}",
-            // self.nodes[&nodepath[0]].in_edges(),
-            // self.nodes[&nodepath[0]].out_edges(),
-            // self.nodes[&nodepath[nodepath.len() - 1]].in_edges(),
-            // self.nodes[&nodepath[nodepath.len() - 1]].out_edges());
-
-            let mut new_read_indices_ori = vec![];
-            let mut new_internal_overlaps = vec![];
-            let mut new_read_names = vec![];
-            let mut median_read_depths = vec![];
-            let mut min_read_depths = vec![];
-            let overlaps = edgepath
-                .iter()
-                .map(|&edge_idx| self.edges[edge_idx].as_ref().unwrap())
-                .collect::<Vec<_>>();
-            let unitig_path_ori = orientation_list(&nodepath, &overlaps);
-            for (i, (&ori, &node_ind)) in unitig_path_ori.iter().zip(nodepath.iter()).enumerate() {
-                old_nodes_to_new_nodes.insert(node_ind, new_unitig_graph.nodes.len());
-                old_nodes_new_ori.insert(node_ind, ori);
-                let unitig = self.nodes.get_mut(&node_ind).unwrap();
-                let mut rdio = std::mem::take(&mut unitig.read_indices_ori);
-                let internal_overlaps = std::mem::take(&mut unitig.internal_overlaps);
-                let read_names = std::mem::take(&mut unitig.read_names);
-                if ori {
-                    new_read_indices_ori.extend(rdio);
-                    new_internal_overlaps.extend(internal_overlaps);
-                    new_read_names.extend(read_names);
-                } else {
-                    rdio = rdio
-                        .into_iter()
-                        .rev()
-                        .map(|(ind, ori)| (ind, !ori))
-                        .collect();
-                    new_read_indices_ori.extend(rdio);
-                    new_internal_overlaps.extend(internal_overlaps.into_iter().rev());
-                    new_read_names.extend(read_names.into_iter().rev());
-                }
-                if i < nodepath.len() - 1 {
-                    new_internal_overlaps
-                        .push(self.edges[edgepath[i]].as_ref().unwrap().overlap.clone());
-                }
-
-                min_read_depths.extend(unitig.read_min_depths_multi.iter().map(|x| *x));
-                median_read_depths.extend(unitig.read_median_depths.iter().map(|x| *x));
-            }
-            let median_min_depth =
-                median_weight_multi(&mut min_read_depths, QUANTILE_UNITIG_WEIGHT);
-            let median_median_depth =
-                median_weight(&mut median_read_depths, QUANTILE_UNITIG_WEIGHT);
-            let new_unitig = UnitigNode {
-                internal_overlaps: new_internal_overlaps,
-                read_names: new_read_names,
-                in_edges: Vec::new(),
-                out_edges: Vec::new(),
-                node_id: new_read_indices_ori[0].0,
-                singleton: edgepath.len() == 0 && new_read_indices_ori.len() == 1,
-                read_indices_ori: new_read_indices_ori,
-                node_hash_id: new_unitig_graph.nodes.len(),
-                min_read_depth_multi: median_min_depth,
-                median_read_depth: median_median_depth,
-                base_info: BaseInfo::default(),
-                mapping_info: MappingInfo::default(),
-                read_min_depths_multi: min_read_depths,
-                read_median_depths: median_read_depths,
-                unique_length: None,
-                alternate: false,
-            };
-            new_unitig_graph
-                .nodes
-                .insert(new_unitig_graph.nodes.len(), new_unitig);
-
             let last_node = &self.nodes[&nodepath[nodepath.len() - 1]];
             if last_node.in_edges().len() > 1 {
                 old_terminal_edges.extend(last_node.in_edges());
@@ -441,20 +366,105 @@ impl UnitigGraph {
                     }
                 }
             }
+
+            let new_id = new_nodes.len();
+            if nodepath.len() == 1 {
+                // Not merged with another unitig: everything but the edges and ids stays.
+                let node_ind = nodepath[0];
+                new_position[node_ind] = (new_id, true);
+                let mut unitig = self.nodes.take(node_ind).unwrap();
+                unitig.in_edges.clear();
+                unitig.out_edges.clear();
+                unitig.node_id = unitig.read_indices_ori[0].0;
+                unitig.node_hash_id = new_id;
+                unitig.singleton = unitig.read_indices_ori.len() == 1;
+                unitig.unique_length = None;
+                unitig.alternate = false;
+                unitig.mapping_info = MappingInfo::default();
+                if unitig.base_info.base_seq.len() > 0 {
+                    unitig.base_info = BaseInfo::default();
+                }
+                new_nodes.push(unitig);
+            } else {
+                let mut new_read_indices_ori = vec![];
+                let mut new_internal_overlaps = vec![];
+                let mut new_read_names = vec![];
+                let mut median_read_depths = vec![];
+                let mut min_read_depths = vec![];
+                let overlaps = edgepath
+                    .iter()
+                    .map(|&edge_idx| self.edges[edge_idx].as_ref().unwrap())
+                    .collect::<Vec<_>>();
+                let unitig_path_ori = orientation_list(&nodepath, &overlaps);
+                for (i, (&ori, &node_ind)) in
+                    unitig_path_ori.iter().zip(nodepath.iter()).enumerate()
+                {
+                    new_position[node_ind] = (new_id, ori);
+                    let unitig = self.nodes.get_mut(&node_ind).unwrap();
+                    let rdio = std::mem::take(&mut unitig.read_indices_ori);
+                    let internal_overlaps = std::mem::take(&mut unitig.internal_overlaps);
+                    let read_names = std::mem::take(&mut unitig.read_names);
+                    if ori {
+                        new_read_indices_ori.extend(rdio);
+                        new_internal_overlaps.extend(internal_overlaps);
+                        new_read_names.extend(read_names);
+                    } else {
+                        new_read_indices_ori
+                            .extend(rdio.into_iter().rev().map(|(ind, ori)| (ind, !ori)));
+                        new_internal_overlaps.extend(internal_overlaps.into_iter().rev());
+                        new_read_names.extend(read_names.into_iter().rev());
+                    }
+                    if i < nodepath.len() - 1 {
+                        new_internal_overlaps
+                            .push(self.edges[edgepath[i]].as_ref().unwrap().overlap.clone());
+                    }
+                    min_read_depths.append(&mut unitig.read_min_depths_multi);
+                    median_read_depths.append(&mut unitig.read_median_depths);
+                }
+                new_nodes.push(Box::new(UnitigNode {
+                    internal_overlaps: new_internal_overlaps,
+                    read_names: new_read_names,
+                    in_edges: Vec::new(),
+                    out_edges: Vec::new(),
+                    node_id: new_read_indices_ori[0].0,
+                    singleton: false,
+                    read_indices_ori: new_read_indices_ori,
+                    node_hash_id: new_id,
+                    min_read_depth_multi: None, // set below
+                    median_read_depth: None,
+                    base_info: BaseInfo::default(),
+                    mapping_info: MappingInfo::default(),
+                    read_min_depths_multi: min_read_depths,
+                    read_median_depths: median_read_depths,
+                    unique_length: None,
+                    alternate: false,
+                }));
+            }
         }
+
+        new_nodes
+            .par_iter_mut()
+            .filter(|node| node.median_read_depth.is_none())
+            .for_each(|node| {
+                node.min_read_depth_multi =
+                    median_weight_multi(&node.read_min_depths_multi, QUANTILE_UNITIG_WEIGHT);
+                node.median_read_depth =
+                    median_weight(&node.read_median_depths, QUANTILE_UNITIG_WEIGHT);
+            });
+        new_unitig_graph.nodes = new_nodes.into();
 
         //Re-edge the graph using the old unitig edges but mapped to the new nodes
         for old_edge_id in old_terminal_edges {
             let old_edge = self.edges[old_edge_id].as_ref().unwrap();
-            let new_node1_ind = old_nodes_to_new_nodes[&old_edge.node1()];
-            let new_node2_ind = old_nodes_to_new_nodes[&old_edge.node2()];
+            let new_node1_ind = new_position[old_edge.node1()].0;
+            let new_node2_ind = new_position[old_edge.node2()].0;
             let old_orientations = self.edges[old_edge_id]
                 .as_ref()
                 .unwrap()
                 .get_orientation(old_edge.node1(), old_edge.node2());
             let new_orientations = (
-                old_nodes_new_ori[&old_edge.node1()],
-                old_nodes_new_ori[&old_edge.node2()],
+                new_position[old_edge.node1()].1,
+                new_position[old_edge.node2()].1,
             );
 
             let new_unitig_edge = UnitigEdge {
@@ -764,7 +774,10 @@ r1:Z=read for first contig, r2:Z=read for second contig\n",
         );
 
         // Segments
-        for (_id, unitig) in self.nodes.iter_mut() {
+        let unitigs = self.nodes.values().collect::<Vec<_>>();
+        let segments = unitigs.par_chunks(1024).map(|unitigs| {
+            let mut gfa = String::new();
+            for unitig in unitigs {
             if !UnitigGraph::unitig_pass_filter(unitig, args) {
                 continue;
             }
@@ -844,6 +857,9 @@ r1:Z=read for first contig, r2:Z=read for second contig\n",
                 }
             }
         }
+            gfa
+        });
+        gfa.extend(segments.collect::<Vec<_>>());
 
         // Links
         for edge in self.edges.iter().flatten() {
@@ -1040,7 +1056,7 @@ r1:Z=read for first contig, r2:Z=read for second contig\n",
     }
 
     fn remove_caps_internal(&mut self) {
-        let node_to_sizeread_map = self.get_all_connected_components(false);
+        let node_to_sizeread_map = self.connected_component_table(false);
         let mut unitigs_to_remove = Vec::new();
         let mut debug_ids = vec![];
 
@@ -1086,7 +1102,7 @@ r1:Z=read for first contig, r2:Z=read for second contig\n",
 
         for node_ind in caps_and_loops {
             if let Some(unitig) = self.nodes.get(&node_ind) {
-                let comp_stats = &node_to_sizeread_map[&node_ind];
+                let comp_stats = node_to_sizeread_map[node_ind].as_ref().unwrap();
                 let bp_size_cc = comp_stats.length;
                 if unitig.read_indices_ori.len() <= 3
                     && unitig.unique_length.unwrap() <= bp_size_cc / 20
@@ -1177,7 +1193,7 @@ r1:Z=read for first contig, r2:Z=read for second contig\n",
     }
 
     fn remove_tips_internal(&mut self, length: usize, num_reads: usize, keep: bool, c: usize) {
-        let node_to_sizeread_map = self.get_all_connected_components(false);
+        let node_to_sizeread_map = self.connected_component_table(false);
         let mut unitigs_to_remove = Vec::new();
         let mut debug_ids = vec![];
 
@@ -1194,7 +1210,7 @@ r1:Z=read for first contig, r2:Z=read for second contig\n",
 
         for dead_end_ind in dead_ends {
             if let Some(unitig) = self.nodes.get(&dead_end_ind) {
-                let comp_stats = &node_to_sizeread_map[&dead_end_ind];
+                let comp_stats = node_to_sizeread_map[dead_end_ind].as_ref().unwrap();
                 let bp_size_cc = comp_stats.length;
                 let reads_in_cc = comp_stats.num_reads;
 
@@ -1234,15 +1250,22 @@ r1:Z=read for first contig, r2:Z=read for second contig\n",
 
     pub fn pop_bubbles(&mut self, max_length: usize, max_number_nodes: Option<usize>, keep: bool) {
         let max_number_nodes = max_number_nodes.unwrap_or(usize::MAX);
-        let mut node_ids = self.nodes.keys().copied().collect::<Vec<_>>();
         let start_time = Instant::now();
 
+        // Bubbles start at branching nodes; popping them only removes edges.
+        let mut node_ids = self
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.in_edges.len() > 1 || node.out_edges.len() > 1)
+            .map(|(&id, node)| (node.read_indices_ori.len(), id))
+            .collect::<Vec<_>>();
+
         // Start with the nodes with the most reads
-        node_ids.sort_by_key(|&x| -1 * (self.nodes[&x].read_indices_ori.len() as i64));
+        node_ids.sort_by_key(|&(num_reads, _)| std::cmp::Reverse(num_reads));
 
         let mut visited: FxHashSet<NodeIndex> = FxHashSet::default();
         let mut num_bubbles = 0;
-        for n_id in node_ids {
+        for (_, n_id) in node_ids {
             for direction in [Direction::Incoming, Direction::Outgoing].iter() {
                 if visited.contains(&n_id) {
                     continue;
@@ -1587,29 +1610,53 @@ r1:Z=read for first contig, r2:Z=read for second contig\n",
         &self,
         unique_length: bool,
     ) -> FxHashMap<NodeIndex, ComponentStats> {
-        use std::collections::VecDeque;
-        let mut visited = FxHashSet::default();
         let mut component_sizes = FxHashMap::default();
+        self.for_each_connected_component(unique_length, |nodes, stats| {
+            for &node in nodes {
+                component_sizes.insert(node, stats.clone());
+            }
+        });
+        component_sizes
+    }
+
+    /// The same as an array indexed by node id.
+    fn connected_component_table(&self, unique_length: bool) -> Vec<Option<ComponentStats>> {
+        let mut table = vec![None; self.nodes.id_bound()];
+        self.for_each_connected_component(unique_length, |nodes, stats| {
+            for &node in nodes {
+                table[node] = Some(stats.clone());
+            }
+        });
+        table
+    }
+
+    fn for_each_connected_component(
+        &self,
+        unique_length: bool,
+        mut process: impl FnMut(&[NodeIndex], ComponentStats),
+    ) {
+        let mut visited = vec![false; self.nodes.id_bound()];
+        // Nodes of the current component in breadth-first order
+        let mut current_visits = vec![];
         let mut component_counter = 0;
 
         // Process each node if not already visited
         for &start_node in self.nodes.keys() {
-            if visited.contains(&start_node) {
+            if visited[start_node] {
                 continue;
             }
 
-            let mut current_visits = vec![];
-
             // BFS on this component
-            let mut queue = VecDeque::new();
-            queue.push_back(start_node);
-            visited.insert(start_node);
+            current_visits.clear();
+            visited[start_node] = true;
             current_visits.push(start_node);
+            let mut num_processed = 0;
 
             let mut component_length = 0;
             let mut component_reads = 0;
 
-            while let Some(curr_node) = queue.pop_front() {
+            while let Some(&curr_node) = current_visits.get(num_processed) {
+                num_processed += 1;
                 let unitig = &self.nodes[&curr_node];
                 if unique_length {
                     component_length = component_length.max(unitig.unique_length.unwrap());
@@ -1627,61 +1674,50 @@ r1:Z=read for first contig, r2:Z=read for second contig\n",
                         edge.from_unitig
                     };
 
-                    if !visited.contains(&next_node) {
-                        visited.insert(next_node);
-                        queue.push_back(next_node);
+                    if !visited[next_node] {
+                        visited[next_node] = true;
                         current_visits.push(next_node);
                     }
                 }
             }
 
-            // Set the component size for all nodes in this component
-            for &node in current_visits.iter() {
-                component_sizes.insert(
-                    node,
-                    ComponentStats {
-                        unique: unique_length,
-                        length: component_length,
-                        num_reads: component_reads,
-                        component_num: component_counter,
-                    },
-                );
-            }
+            process(
+                &current_visits,
+                ComponentStats {
+                    unique: unique_length,
+                    length: component_length,
+                    num_reads: component_reads,
+                    component_num: component_counter,
+                },
+            );
 
             component_counter += 1;
         }
-
-        component_sizes
     }
 
     // Calculate the consensus sequence of all unitigs
     pub fn get_sequence_info(&mut self, reads: &[TwinRead], config: &GetSequenceInfoConfig) {
         let blunted = config.blunted;
         let dna_seq_info = config.dna_seq_info;
-        let cut_map;
-
-        if blunted {
-            cut_map = self.cut_overlap_boundaries();
+        let cut_map = if blunted {
+            self.cut_overlap_boundaries()
         } else {
-            cut_map = self
-                .nodes
-                .keys()
-                .map(|k| (*k, (0, 0)))
-                .collect::<FxHashMap<_, _>>();
-        }
+            FxHashMap::default()
+        };
 
-        let mut baseinfos = vec![];
-        for (key, node) in self.nodes.iter() {
-            let left_cut = cut_map[key].0;
-            let right_cut = cut_map[key].1;
-            let base_info;
-            base_info = get_base_info_overlaps(left_cut, right_cut, node, reads, dna_seq_info);
-            baseinfos.push((*key, base_info));
-        }
-
-        for (key, base_info) in baseinfos {
-            self.nodes.get_mut(&key).unwrap().base_info = base_info;
-        }
+        self.nodes.par_iter_mut().for_each(|(key, node)| {
+            let (left_cut, right_cut) = cut_map.get(key).copied().unwrap_or((0, 0));
+            // `re_unitig` keeps the information of unitigs that did not change.
+            let info = &node.base_info;
+            let up_to_date = info.present
+                && !dna_seq_info
+                && info.base_seq.len() == 0
+                && (info.left_cut, info.right_cut) == (left_cut, right_cut);
+            if !up_to_date {
+                node.base_info =
+                    get_base_info_overlaps(left_cut, right_cut, node, reads, dna_seq_info);
+            }
+        });
 
         if !blunted {
             self.get_unique_lengths();
@@ -2559,32 +2595,33 @@ r1:Z=read for first contig, r2:Z=read for second contig\n",
 
     //Assume that the graph has not been blunted.
     fn get_unique_lengths(&mut self) {
-        for node in self.nodes.values_mut() {
+        let edges = &self.edges;
+        self.nodes.par_iter_mut().for_each(|(_, node)| {
             if node.right_cut() > 0 || node.left_cut() > 0 {
                 panic!("Node has been blunted. Cannot calculate unique length.");
             }
             let non_self_edges_in = node.in_edges().iter().filter(|&x| {
-                let edge = self.edges[*x].as_ref().unwrap();
+                let edge = edges[*x].as_ref().unwrap();
                 edge.from_unitig != edge.to_unitig
             });
             let non_self_edges_out = node.out_edges().iter().filter(|&x| {
-                let edge = self.edges[*x].as_ref().unwrap();
+                let edge = edges[*x].as_ref().unwrap();
                 edge.from_unitig != edge.to_unitig
             });
 
             let in_max_overlap = non_self_edges_in
-                .map(|x| self.edges[*x].as_ref().unwrap().overlap.overlap_len_bases)
+                .map(|x| edges[*x].as_ref().unwrap().overlap.overlap_len_bases)
                 .max()
                 .unwrap_or(0);
             let out_max_overlap = non_self_edges_out
-                .map(|x| self.edges[*x].as_ref().unwrap().overlap.overlap_len_bases)
+                .map(|x| edges[*x].as_ref().unwrap().overlap.overlap_len_bases)
                 .max()
                 .unwrap_or(0);
             node.unique_length = Some(
                 (node.cut_length() as i64 - in_max_overlap.max(out_max_overlap) as i64).max(0)
                     as usize,
             );
-        }
+        });
     }
 
     pub fn cut_coverage(&mut self, cov: f64) {
@@ -3094,7 +3131,6 @@ r1:Z=read for first contig, r2:Z=read for second contig\n",
         _args: &Cli,
     ) -> FxHashMap<NodeIndex, FxHashSet<NodeIndex>> {
         let min_contig_length = 100_000;
-        let mut strain_repeats = FxHashMap::default();
         let mut read_to_contig_map = FxHashMap::default();
         for (contig_id, contig) in self.nodes.iter() {
             if contig.cut_length() < min_contig_length {
@@ -3104,68 +3140,41 @@ r1:Z=read for first contig, r2:Z=read for second contig\n",
                 read_to_contig_map.insert(*read_id, *contig_id);
             }
         }
-        for (contig_id, contig) in self.nodes.iter() {
+        self.nodes
+            .par_iter()
             //Only large enough contigs
-            if contig.cut_length() < min_contig_length {
-                continue;
-            }
-
-            // Get contigs that share reads with this contig
-            let mut strain_repeats_contig = FxHashMap::default();
-            for (read_id, _) in contig.read_indices_ori.iter() {
-                if let Some(similar_reads) = overlap_adj_map.adj_map.get(read_id) {
+            .filter(|(_, contig)| contig.cut_length() >= min_contig_length)
+            .filter_map(|(contig_id, contig)| {
+                // Get contigs that share reads with this contig
+                let mut shared_reads: FxHashMap<NodeIndex, FxHashSet<NodeIndex>> =
+                    FxHashMap::default();
+                for (read_id, _) in contig.read_indices_ori.iter() {
+                    let Some(similar_reads) = overlap_adj_map.adj_map.get(read_id) else {
+                        continue;
+                    };
                     for similar_read in similar_reads.iter() {
-                        if let Some(contig_id_similar) = read_to_contig_map.get(similar_read) {
-                            if contig_id != contig_id_similar {
-                                let count = strain_repeats_contig
-                                    .entry(*contig_id_similar)
-                                    .or_insert(FxHashSet::default());
-                                count.insert(similar_read);
+                        if let Some(similar_contig) = read_to_contig_map.get(similar_read) {
+                            if contig_id != similar_contig {
+                                shared_reads
+                                    .entry(*similar_contig)
+                                    .or_default()
+                                    .insert(*similar_read);
                             }
                         }
                     }
                 }
-            }
 
-            //Try half contain,
-            for (contig_id_repeats, count) in strain_repeats_contig.iter() {
-                let smaller_contig_repeat = self.nodes.get(contig_id_repeats).unwrap();
-                if smaller_contig_repeat.cut_length() < min_contig_length {
-                    continue;
-                }
-                if count.len() > smaller_contig_repeat.read_indices_ori.len() / 2 {
-                    let contig_set = strain_repeats
-                        .entry(*contig_id)
-                        .or_insert(FxHashSet::default());
-                    contig_set.insert((*contig_id_repeats, count.len()));
-                }
-            }
-        }
-
-        //Print for debugging
-        for (contig_id, contig_set) in strain_repeats.iter() {
-            let contig = self.nodes.get(contig_id).unwrap();
-            let mut contig_str = String::new();
-            for (contig_id_2, cont_reads) in contig_set.iter() {
-                let contig = self.nodes.get(contig_id_2).unwrap();
-                contig_str.push_str(&format!(
-                    "{}, contained: {}, num reads: {} ",
-                    contig.node_id,
-                    cont_reads,
-                    contig.read_indices_ori.len()
-                ));
-            }
-            log::trace!(
-                "Contig {} has strain repeats: {}",
-                contig.node_id,
-                contig_str
-            );
-        }
-
-        return strain_repeats
-            .into_iter()
-            .map(|(k, v)| (k, v.into_iter().map(|(k, _)| k).collect()))
-            .collect();
+                //Try half contain,
+                let repeats: FxHashSet<NodeIndex> = shared_reads
+                    .into_iter()
+                    .filter(|(id, reads)| {
+                        reads.len() > self.nodes[id].read_indices_ori.len() / 2
+                    })
+                    .map(|(id, _)| id)
+                    .collect();
+                (!repeats.is_empty()).then_some((*contig_id, repeats))
+            })
+            .collect()
     }
 
     pub fn random_walk_over_graph_and_cut<T>(
@@ -3255,7 +3264,7 @@ r1:Z=read for first contig, r2:Z=read for second contig\n",
         }
 
         let timer = Instant::now();
-        let connected_component_stats_unique = self.get_all_connected_components(true);
+        let connected_component_stats_unique = self.connected_component_table(true);
         log::debug!("Time elapsed in getting connected components: {:?}", timer.elapsed());
 
         let removed_edges = RefCell::new(FxHashSet::<EdgeIndex>::default());
@@ -3293,8 +3302,8 @@ r1:Z=read for first contig, r2:Z=read for second contig\n",
 
                     //Aggressive for small CCs
                     if options.special_small {
-                        let unique_stats = connected_component_stats_unique
-                            .get(&edge.from_unitig)
+                        let unique_stats = connected_component_stats_unique[edge.from_unitig]
+                            .as_ref()
                             .unwrap();
                         if unique_stats.length < 100_000 && unique_stats.num_reads < 100 {
                             safe_length_adjusted = 1000;
@@ -3705,7 +3714,7 @@ mod tests {
 
     // Helper struct to make test graph construction easier
     struct MockUnitigBuilder {
-        nodes: NodeMap<NodeIndex, UnitigNode>,
+        nodes: NodeMap<UnitigNode>,
         edges: Vec<Option<UnitigEdge>>,
         next_node_id: NodeIndex,
         corresponding_reads: Vec<TwinRead>,

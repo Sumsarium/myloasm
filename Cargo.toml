@@ -20,14 +20,12 @@ bincode = "1"
 clap = { version = "4.4", features = ["derive"] }
 #rust-htslib= { version = "0.46", default-features = false }
 statrs = "0.16"
-spmc = "0.3"
 fishers_exact = "1.0"
 fxhash = "0"
 #bio-seq = { version = "0.14", features = ["serde"]}
 bio-seq = { git = "https://github.com/bluenote-1577/bio-seq.git", features = ["serde"]}
 rust-lapper = { version = "1.1", features = ["with_serde"]}
 memory-stats = "1.2.0"
-fastbloom = "0.17.0"
 crossbeam-channel = "0.5.13"
 flate2 = { version = "1.0.17", features = ["zlib-ng"], default-features = false }
 gzp = { version = "0.11.3", default-features = false, features = ["deflate_rust"] }

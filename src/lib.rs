@@ -7,6 +7,7 @@ pub mod kmc;
 pub mod kmer_comp;
 pub mod map_processing;
 pub mod mapping;
+pub mod node_table;
 pub mod minimizer_index;
 pub mod polishing;
 pub mod polishing_mod;

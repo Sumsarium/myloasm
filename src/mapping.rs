@@ -1311,11 +1311,13 @@ fn unitigs_to_tr(
     solid_kmers: &HashSet<Kmer48>,
     high_freq_kmers: &HashSet<Kmer48>,
     args: &Cli,
+    keep: impl Fn(&unitig::UnitigNode) -> bool + Sync,
 ) -> FxHashMap<usize, TwinRead> {
     let tr_unitigs = Mutex::new(FxHashMap::default());
     unitig_graph
         .nodes
         .par_iter()
+        .filter(|(_, unitig)| keep(unitig))
         .for_each(|(&node_hash_id, unitig)| {
             let id = format!("u{}", unitig.read_indices_ori[0].0);
             let u8_seq = unitig
@@ -1893,13 +1895,14 @@ pub fn map_to_dereplicate(
         snpmer_set.insert(snpmer2);
     }
 
-    //Convert unitigs to twinreads
-    let mut tr_unitigs = unitigs_to_tr(
+    //Convert unitigs that pass the abundance filter to twinreads
+    let tr_unitigs = unitigs_to_tr(
         unitig_graph,
         &snpmer_set,
         &kmer_info.solid_kmers,
         &kmer_info.high_freq_kmers,
         args,
+        |unitig| unitig.passes_abundance_thresholds(args),
     );
     drop(snpmer_set);
     let contained_contigs = Mutex::new(FxHashSet::default());
@@ -1911,12 +1914,6 @@ pub fn map_to_dereplicate(
             contained_contigs.lock().unwrap().insert(id);
         }
     }
-
-    // Remove unitigs that fail the three filters below
-    tr_unitigs.retain(|&id, _| {
-        let node_unitig = &unitig_graph.nodes[&id];
-        node_unitig.passes_abundance_thresholds(args)
-    });
 
     let unitigs_to_index = tr_unitigs
         .iter()
@@ -2115,6 +2112,7 @@ pub fn map_reads_to_unitigs(
         &kmer_info.solid_kmers,
         &kmer_info.high_freq_kmers,
         args,
+        |_| true,
     );
     drop(snpmer_set);
 
