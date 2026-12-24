@@ -102,10 +102,15 @@ myloasm reads.fq.gz -o out -t 20 --curate-assembly contigs.fa   # curate an exis
 ```
 
 All reads are mapped to the contigs (`minimap2 -c -x lr:hq -p 0.8`; secondary and supplementary
-alignments count too). A contig is cut where at least 90% of the alignments are clipped, with
-coverage and clipped alignments of 3 or more, and more than 500 bp from its ends. Regions longer than
-100 bp that no read aligns to are taken out. Contigs without any alignment are kept as they are. The
-thresholds can be changed with the `--curate-*` options.
+alignments count too). A contig is cut where at least three alignments are clipped and at most one
+goes on, or where at least 90% are clipped, more than 500 bp from its ends. One read is not enough to
+keep a join because a chimeric read supports the wrong join that it made. This adapts to the coverage
+of each contig, so there is nothing to set for a sample type. Alignments of a small part from the
+middle of a read are ignored here, because they pile up on short repeats. Regions longer than 100 bp
+that no read aligns to are taken out. Contigs without any alignment are kept as they are.
+
+`--curate-clip-ratio 0.9` cuts at a fixed ratio instead and counts every alignment, which gives the
+same result as `rust-anvio-mis`. The other thresholds can be changed with the `--curate-*` options.
 
 | Output | Content |
 |---|---|
@@ -116,10 +121,8 @@ thresholds can be changed with the `--curate-*` options.
 
 `assembly_primary.fa` itself is not changed.
 
-A wrong join made by a single chimeric read is supported by that read, so at 90% it is only cut if
-at least nine other alignments are clipped there. `--curate-clip-ratio 0.8` finds more wrong joins in
-low-coverage contigs, at a higher risk of cutting correct ones. Joins inside repeats longer than the
-reads are not found, because reads from the other copies align across them.
+Joins inside repeats longer than the reads are not found, because reads from the other copies align
+across them.
 
 The criteria come from anvi'o's `anvi-script-find-misassemblies`
 ([Trigodet et al., Nature Biotechnology 2026](https://doi.org/10.1038/s41587-025-02971-8)) and its Rust

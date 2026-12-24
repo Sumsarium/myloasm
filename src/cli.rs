@@ -60,9 +60,9 @@ pub struct Cli {
     #[arg(long, help_heading = CLI_HEADINGS[5], value_name = "FASTA (.gz)")]
     pub curate_assembly: Option<String>,
 
-    /// Cut where at least this fraction of the alignments is clipped
-    #[arg(long, default_value_t = 0.9, help_heading = CLI_HEADINGS[5], value_name = "FRACTION")]
-    pub curate_clip_ratio: f64,
+    /// Cut where at least this fraction of the alignments is clipped, as rust-anvio-mis does (0.9 there). By default the limit follows from the coverage at each position
+    #[arg(long, help_heading = CLI_HEADINGS[5], value_name = "FRACTION")]
+    pub curate_clip_ratio: Option<f64>,
 
     /// Ignore clipping within this many bp of a contig end
     #[arg(long, default_value_t = 500, help_heading = CLI_HEADINGS[5], value_name = "BP")]
