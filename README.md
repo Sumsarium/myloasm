@@ -25,6 +25,8 @@ assemblies were byte-identical to v. 0.7.1 on every dataset where both versions 
   GenomeWorks cudapoa. Its consensus differs slightly from the CPU's (k-mer QV 30.46 vs 30.49 and
   36.57 vs 36.68 on two test sets). It has not been re-tested since the latest k-mer counting,
   index and graph changes. See [gpu/README.md](gpu/README.md).
+- **Optional misassembly curation:** `--curate` maps the reads back to the finished assembly and cuts
+  contigs that the reads contradict; see [Curating misassemblies](#curating-misassemblies).
 - **Easy install:** `conda/install.sh` (add `--gpu` for GPU) builds everything in a conda
   environment; see [Building from source with conda](#building-from-source-with-conda).
 
@@ -88,6 +90,41 @@ conda activate myloasm      # or myloasm-gpu
 The GPU build also fetches and compiles NVIDIA GenomeWorks' cudapoa inside the environment;
 it needs an NVIDIA driver for CUDA 12.6 or newer. See [gpu/README.md](gpu/README.md).
 The environments are described in [conda/](conda/) if you prefer to set them up by hand.
+
+### Curating misassemblies
+
+This needs [minimap2](https://github.com/lh3/minimap2), for example from
+`conda install -c conda-forge -c bioconda minimap2`.
+
+```sh
+myloasm reads.fq.gz -o out -t 20 --curate                       # assemble, then curate
+myloasm reads.fq.gz -o out -t 20 --curate-assembly contigs.fa   # curate an existing assembly
+```
+
+All reads are mapped to the contigs (`minimap2 -c -x lr:hq -p 0.8`; secondary and supplementary
+alignments count too). A contig is cut where at least 90% of the alignments are clipped, with
+coverage and clipped alignments of 3 or more, and more than 500 bp from its ends. Regions longer than
+100 bp that no read aligns to are taken out. Contigs without any alignment are kept as they are. The
+thresholds can be changed with the `--curate-*` options.
+
+| Output | Content |
+|---|---|
+| `assembly_primary_curated.fa` | Curated contigs. Pieces of a cut contig have their source coordinates in the name, such as `u7ctg_1-5000_len-5000_...` |
+| `curation/contig_info.tsv` | Length, depth, circularity, source and status of every contig and piece |
+| `curation/clipping.tsv`, `curation/zero_coverage.tsv` | Evidence for each change, in the format of `rust-anvio-mis` |
+| `curation/removed_sequences.fa` | Regions without coverage, and pieces shorter than 1000 bp |
+
+`assembly_primary.fa` itself is not changed.
+
+A wrong join made by a single chimeric read is supported by that read, so at 90% it is only cut if
+at least nine other alignments are clipped there. `--curate-clip-ratio 0.8` finds more wrong joins in
+low-coverage contigs, at a higher risk of cutting correct ones. Joins inside repeats longer than the
+reads are not found, because reads from the other copies align across them.
+
+The criteria come from anvi'o's `anvi-script-find-misassemblies`
+([Trigodet et al., Nature Biotechnology 2026](https://doi.org/10.1038/s41587-025-02971-8)) and its Rust
+port [rust-anvio-mis](https://github.com/bluenote-1577/rust-anvio-mis). The implementation here is
+independent. Please cite Trigodet et al. if you use it.
 
 ### Citation
 

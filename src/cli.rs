@@ -52,6 +52,38 @@ pub struct Cli {
     #[arg(long, help_heading = CLI_HEADINGS[1], hide = true, value_name = "PATH")]
     pub kmc_stranded_db: Option<String>,
 
+    /// Map the reads back to the finished assembly, cut contigs where all reads are clipped, and take out regions without coverage. Writes `assembly_primary_curated.fa` and `curation/` next to the usual output. Needs minimap2
+    #[arg(long, help_heading = CLI_HEADINGS[5])]
+    pub curate: bool,
+
+    /// Only curate this existing assembly with the input reads, without assembling. Needs minimap2
+    #[arg(long, help_heading = CLI_HEADINGS[5], value_name = "FASTA (.gz)")]
+    pub curate_assembly: Option<String>,
+
+    /// Cut where at least this fraction of the alignments is clipped
+    #[arg(long, default_value_t = 0.9, help_heading = CLI_HEADINGS[5], value_name = "FRACTION")]
+    pub curate_clip_ratio: f64,
+
+    /// Ignore clipping within this many bp of a contig end
+    #[arg(long, default_value_t = 500, help_heading = CLI_HEADINGS[5], value_name = "BP")]
+    pub curate_end_dist: usize,
+
+    /// Cut only where the coverage is at least this
+    #[arg(long, default_value_t = 3, help_heading = CLI_HEADINGS[5], value_name = "COVERAGE")]
+    pub curate_min_cov: u32,
+
+    /// Cut only where at least this many alignments are clipped
+    #[arg(long, default_value_t = 3, help_heading = CLI_HEADINGS[5], value_name = "COUNT")]
+    pub curate_min_clip: u32,
+
+    /// Take out regions without coverage that are longer than this
+    #[arg(long, default_value_t = 100, help_heading = CLI_HEADINGS[5], value_name = "BP")]
+    pub curate_zero_cov_len: usize,
+
+    /// Set aside pieces of a cut contig that are shorter than this
+    #[arg(long, default_value_t = 1000, help_heading = CLI_HEADINGS[5], value_name = "BP")]
+    pub curate_min_piece: usize,
+
     /// Compression ratio (1/c k-mers selected).
     #[arg(long, default_value = "11", help_heading = CLI_HEADINGS[1], hide = true)]
     pub c: usize,

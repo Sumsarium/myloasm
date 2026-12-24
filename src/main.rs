@@ -9,6 +9,7 @@ use fxhash::FxHashMap;
 use fxhash::FxHashSet;
 use myloasm::cli;
 use myloasm::constants::*;
+use myloasm::curation;
 use myloasm::graph::GraphNode;
 use myloasm::kmc;
 use myloasm::kmer_comp;
@@ -53,6 +54,16 @@ fn main() {
     let mut args = cli::Cli::parse();
 
     let output_dir = initialize_setup(&mut args);
+
+    if let Some(assembly) = &args.curate_assembly {
+        let reads: Vec<PathBuf> = args.input_files.iter().map(PathBuf::from).collect();
+        log::info!("Curating {}...", assembly);
+        if let Err(e) = curation::curate_assembly(Path::new(assembly), &reads, &args) {
+            log::error!("Curation failed: {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
 
     log::info!("Starting assembly...");
     let mut timer = PipelineTimer::new();
@@ -277,6 +288,15 @@ fn main() {
     log::info!("Dereplicating polished contigs with skani...");
     skani_dereplicate::dereplicate_with_skani(POLISHED_CONTIGS_NAME, &args);
 
+    let mut curation_result = Ok(());
+    if args.curate {
+        log::info!("Curating the primary assembly...");
+        let primary = Path::new(&args.output_dir).join("assembly_primary.fa");
+        curation_result = timer.measure("Step 11: curate_assembly", || {
+            curation::curate_assembly(&primary, &kmer_info.read_files, &args).map(|_| ())
+        });
+    }
+
     let etc_dir = Path::new(&args.output_dir).join("misc");
     std::fs::create_dir_all(&etc_dir).expect("Could not create temp directory for misc files");
     timer.write_tsv(&etc_dir.join("timing_steps.tsv"));
@@ -285,6 +305,10 @@ fn main() {
         "Assembly completed. Total time elapsed is {:?}",
         total_start_time.elapsed()
     );
+    if let Err(e) = curation_result {
+        log::error!("Curation failed, but the assembly is complete: {}", e);
+        std::process::exit(1);
+    }
 }
 
 fn my_own_format_colored(
@@ -330,13 +354,30 @@ fn initialize_setup(args: &mut cli::Cli) -> PathBuf {
     }
 
     for file in &args.input_files {
-        if !Path::new(file).exists() && file != MAGIC_EXIST_STRING {
+        let is_file = Path::new(file).exists();
+        if !is_file && (file != MAGIC_EXIST_STRING || args.curate_assembly.is_some()) {
             eprintln!(
                 "ERROR [myloasm] Input file {} does not exist. Exiting.",
                 file
             );
             std::process::exit(1);
         }
+    }
+
+    if let Some(assembly) = &args.curate_assembly {
+        if !Path::new(assembly).exists() {
+            eprintln!(
+                "ERROR [myloasm] Assembly {} does not exist. Exiting.",
+                assembly
+            );
+            std::process::exit(1);
+        }
+    }
+
+    // Better to stop here than after hours of assembly.
+    if (args.curate || args.curate_assembly.is_some()) && !curation::minimap2_is_installed() {
+        eprintln!("ERROR [myloasm] Curation needs minimap2, which was not found. Exiting.");
+        std::process::exit(1);
     }
 
     let output_dir = Path::new(args.output_dir.as_str());

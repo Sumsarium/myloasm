@@ -212,3 +212,87 @@ fn test_nanopore_basic_run_48kb_plasmid_fasta() -> Result<(), Box<dyn std::error
     println!("Contigs found: {:?}", contigs);
     Ok(())
 }
+
+fn fasta_records(path: &Path) -> Vec<(String, String)> {
+    let mut records = Vec::new();
+    for line in fs::read_to_string(path).unwrap().lines() {
+        match line.strip_prefix('>') {
+            Some(header) => records.push((header.to_string(), String::new())),
+            None => records.last_mut().unwrap().1.push_str(line),
+        }
+    }
+    records
+}
+
+#[test]
+fn test_curation() -> Result<(), Box<dyn std::error::Error>> {
+    if !myloasm::curation::minimap2_is_installed() {
+        eprintln!("minimap2 is not installed; skipping");
+        return Ok(());
+    }
+    let reads = Path::new("tests/reads/2kb_plas.fq");
+    let temp_dir = TempDir::new()?;
+    let output_dir = temp_dir.path().join("assembled");
+    Command::cargo_bin("myloasm")?
+        .arg(reads)
+        .arg("-o")
+        .arg(&output_dir)
+        .args(&["-t", "4", "--curate"])
+        .assert()
+        .success();
+
+    // A correct assembly is not changed.
+    let primary = fs::read_to_string(output_dir.join("assembly_primary.fa"))?;
+    let curated = fs::read_to_string(output_dir.join("assembly_primary_curated.fa"))?;
+    assert!(!primary.is_empty());
+    assert_eq!(primary, curated);
+
+    // Append sequence that is in no read to the contig. It is taken out again.
+    let contig = fasta_records(&output_dir.join("assembly_primary.fa")).remove(0).1;
+    let mut state = 1u64;
+    let foreign: String = (0..3000)
+        .map(|_| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            b"ACGT"[(state >> 60) as usize & 3] as char
+        })
+        .collect();
+    let assembly = temp_dir.path().join("wrong.fa");
+    fs::write(&assembly, format!(">wrong some text\n{contig}{foreign}\n"))?;
+    Command::cargo_bin("myloasm")?
+        .arg(reads)
+        .arg("--curate-assembly")
+        .arg(&assembly)
+        .arg("-o")
+        .arg(temp_dir.path())
+        .args(&["-t", "4"])
+        .assert()
+        .success();
+    let curated = fasta_records(&temp_dir.path().join("wrong_curated.fa"));
+    assert_eq!(curated.len(), 1);
+    let (header, seq) = &curated[0];
+    assert_eq!(header, &format!("wrong_1-{} some text", seq.len()));
+    assert!(seq.len().abs_diff(contig.len()) < 20);
+    let removed = fasta_records(&temp_dir.path().join("curation/removed_sequences.fa"));
+    assert_eq!(
+        format!("{}{}", seq, removed[0].1),
+        format!("{contig}{foreign}")
+    );
+    Ok(())
+}
+
+#[test]
+fn test_curation_without_minimap2() -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = TempDir::new()?;
+    let output_dir = temp_dir.path().join("output");
+    Command::cargo_bin("myloasm")?
+        .arg("tests/reads/2kb_plas.fq")
+        .arg("-o")
+        .arg(&output_dir)
+        .arg("--curate")
+        .env("PATH", temp_dir.path())
+        .assert()
+        .failure();
+    // It stops before the assembly starts.
+    assert!(!output_dir.exists());
+    Ok(())
+}
