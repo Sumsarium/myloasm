@@ -33,7 +33,8 @@ assemblies were byte-identical to v. 0.7.1 on every dataset where both versions 
 All runs used the CPU with 12 threads, one run at a time, on a computer with 130 GB RAM. Memory was
 capped at 120 GB.
 
-**PacBio HiFi soil metagenome** (`--hifi`; random samples of one dataset, one run each)
+**PacBio HiFi soil metagenome** (`--hifi`; one run each; 71.2 Gbp is the
+full dataset, and the smaller ones are random samples of it)
 
 | Dataset | Version | Time | Peak RAM |
 |---|---|---|---|
@@ -41,6 +42,16 @@ capped at 120 GB.
 | 7.1 Gbp soil | Myloasm rwo | **14.9 min** | **12.9 GB** |
 | 21.4 Gbp soil | Myloasm v. 0.7.1 | stopped after 27 min | out of memory (over 120 GB) |
 | 21.4 Gbp soil | Myloasm rwo | **74.9 min** | **34.2 GB** |
+| 71.2 Gbp soil | Myloasm v. 0.7.1 | not run | not run (already out of memory at 21.4 Gbp) |
+| 71.2 Gbp soil | Myloasm rwo | **8 h 31 min** | **76.7 GB** |
+
+Assemblies from Myloasm rwo (primary contigs; completeness and contamination not checked):
+
+| Dataset | Contigs | Total length | N50 | Contigs of 1 Mbp or more | Circular contigs of 1 Mbp or more |
+|---|---|---|---|---|---|
+| 7.1 Gbp soil | 26,984 | 0.73 Gbp | 30.0 kb | 4 | 0 |
+| 21.4 Gbp soil | 81,485 | 2.47 Gbp | 34.8 kb | 77 | 5 |
+| 71.2 Gbp soil | 236,403 | 7.94 Gbp | 40.4 kb | 379 | 51 |
 
 ![Peak RAM on the soil datasets](docs/benchmarks/soil_peak_ram.png)
 
