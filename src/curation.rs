@@ -147,8 +147,9 @@ enum Role {
 struct Evidence {
     len: usize,
     coverage: Coverage,
-    /// Coverage by alignments that are ignored when looking for wrong joins.
-    ignored: Coverage,
+    /// Like `coverage`, for the alignments that are not ignored when looking for wrong joins, and
+    /// including their deletions: a read supports a join even if it has a deletion there.
+    spans: Coverage,
     /// First aligned positions of alignments whose read continues to the left.
     left_clips: Vec<u32>,
     /// Last aligned positions of alignments whose read continues to the right.
@@ -176,7 +177,7 @@ impl Evidence {
         Evidence {
             len,
             coverage: coverage(),
-            ignored: coverage(),
+            spans: coverage(),
             ..Default::default()
         }
     }
@@ -191,12 +192,6 @@ impl Evidence {
         clipped_right: bool,
         role: Role,
     ) {
-        let mut add_block = |start, end| {
-            self.coverage.add_block(start, end);
-            if role == Role::Ignored {
-                self.ignored.add_block(start, end);
-            }
-        };
         let mut pos = start;
         let mut block_start = start;
         for op in ops {
@@ -204,7 +199,7 @@ impl Evidence {
                 Op::Aligned(n) => pos += n as usize,
                 Op::Deleted(n) => {
                     if pos > block_start {
-                        add_block(block_start, pos);
+                        self.coverage.add_block(block_start, pos);
                     }
                     pos += n as usize;
                     block_start = pos;
@@ -212,7 +207,10 @@ impl Evidence {
             }
         }
         if pos > block_start {
-            add_block(block_start, pos);
+            self.coverage.add_block(block_start, pos);
+        }
+        if role != Role::Ignored && pos > start {
+            self.spans.add_block(start, pos);
         }
         // A read that runs past a contig end is no evidence against the contig.
         let left_clip = (clipped_left && start != 0).then_some(start as u32);
@@ -232,7 +230,10 @@ impl Evidence {
 
     fn findings(mut self, params: &CurationParams) -> Findings {
         let depths = self.coverage.depths();
-        let ignored = self.ignored.depths();
+        let spans = match params.clip_ratio {
+            Some(_) => None,
+            None => Some(self.spans.depths()),
+        };
         let total: u64 = depths.iter().map(|&d| d as u64).sum();
 
         let mut findings = Findings {
@@ -251,7 +252,7 @@ impl Evidence {
             let clipping = site.len() as u32;
             let n_neutral = neutral.partition_point(|&p| p <= site[0].0)
                 - neutral.partition_point(|&p| p < site[0].0);
-            let coverage = (depths[pos] - ignored[pos]) as u32 - n_neutral as u32;
+            let coverage = spans.as_ref().unwrap_or(&depths)[pos] as u32 - n_neutral as u32;
             if is_wrong_join(coverage, clipping, params)
                 && pos > params.end_dist
                 && self.len - pos > params.end_dist
@@ -798,6 +799,22 @@ mod tests {
             let f = evidence.remove(0).findings(&auto);
             assert_eq!(f.clip_sites.len(), n_sites);
         }
+    }
+
+    #[test]
+    fn read_with_a_deletion_supports_a_join() {
+        let auto = CurationParams {
+            clip_ratio: None,
+            ..params()
+        };
+        let mut e = Evidence::new(10_000);
+        for _ in 0..4 {
+            aligned(&mut e, 0, 4000, false, true);
+        }
+        aligned(&mut e, 0, 10_000, false, false);
+        let ops = [Op::Aligned(3990), Op::Deleted(20), Op::Aligned(5990)];
+        e.add_alignment(0, ops.into_iter(), false, false, Role::Full);
+        assert!(e.findings(&auto).clip_sites.is_empty());
     }
 
     #[test]
