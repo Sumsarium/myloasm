@@ -12,13 +12,15 @@
 //! <https://github.com/bluenote-1577/rust-anvio-mis>. This is an independent implementation. Every
 //! alignment counts, including secondary and supplementary ones.
 //!
-//! With a fixed clipping ratio the results are the same as theirs. By default, two things differ:
+//! With a fixed clipping ratio the results are the same as theirs. By default, three things differ:
 //!
 //! * A wrong join is often made by one chimeric read, which then supports it. One read across a join
 //!   is therefore not enough to keep it, whatever the coverage. The same chimera is not expected
 //!   twice, so this needs no tuning to the sample.
 //! * An alignment of a small part from the middle of a read says nothing about a join. Such
 //!   alignments pile up on short repeats, where they would outnumber the reads of a rare organism.
+//! * A clipped read counts only if its aligned part closely matches the contig. In complex samples,
+//!   reads of related organisms without a contig of their own are clipped where the genomes differ.
 
 use crate::cli::Cli;
 use needletail::parse_fastx_file;
@@ -40,6 +42,9 @@ const MINIMAP2_ARGS: [&str; 7] = ["-c", "-x", "lr:hq", "-p", "0.8", "-I", "1000G
 const MAX_CHIMERIC_SUPPORT: u32 = 1;
 /// Fraction of clipped alignments that is enough whatever the coverage, if no ratio is given.
 const AUTO_CLIP_RATIO: f64 = 0.9;
+/// Largest difference between a clipped read and the contig, if no ratio is given (gap-compressed,
+/// from minimap2). It leaves room for the errors of the read and of a contig with low coverage.
+const MAX_CLIPPED_DIVERGENCE: f64 = 0.02;
 
 #[derive(Debug, Clone)]
 pub struct CurationParams {
@@ -127,6 +132,16 @@ impl Coverage {
     }
 }
 
+/// How an alignment is used for finding wrong joins. It always counts as coverage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// Supports the joins that it crosses, and speaks against the contig where it is clipped.
+    Full,
+    /// Supports the joins that it crosses, but where it is clipped it says nothing.
+    Support,
+    Ignored,
+}
+
 /// What the alignments to one contig show.
 #[derive(Debug, Default)]
 struct Evidence {
@@ -138,6 +153,8 @@ struct Evidence {
     left_clips: Vec<u32>,
     /// Last aligned positions of alignments whose read continues to the right.
     right_clips: Vec<u32>,
+    /// Like the two above, for alignments that say nothing where they are clipped.
+    neutral_clips: Vec<u32>,
 }
 
 /// Whether enough of the alignments at a position end there for the contig to be cut.
@@ -165,19 +182,18 @@ impl Evidence {
     }
 
     /// Add an alignment that starts at `start`. `clipped_left` and `clipped_right` say whether the
-    /// read goes on beyond the alignment, in the direction of the contig. An `ignored` alignment only
-    /// shows that the contig is covered, and is not used for finding wrong joins.
+    /// read goes on beyond the alignment, in the direction of the contig.
     fn add_alignment(
         &mut self,
         start: usize,
         ops: impl Iterator<Item = Op>,
         clipped_left: bool,
         clipped_right: bool,
-        ignored: bool,
+        role: Role,
     ) {
         let mut add_block = |start, end| {
             self.coverage.add_block(start, end);
-            if ignored {
+            if role == Role::Ignored {
                 self.ignored.add_block(start, end);
             }
         };
@@ -198,19 +214,23 @@ impl Evidence {
         if pos > block_start {
             add_block(block_start, pos);
         }
-        if ignored {
-            return;
-        }
         // A read that runs past a contig end is no evidence against the contig.
-        if clipped_left && start != 0 {
-            self.left_clips.push(start as u32);
-        }
-        if clipped_right && pos != self.len && pos > 0 {
-            self.right_clips.push(pos as u32 - 1);
+        let left_clip = (clipped_left && start != 0).then_some(start as u32);
+        let right_clip = (clipped_right && pos != self.len && pos > 0).then(|| pos as u32 - 1);
+        match role {
+            Role::Full => {
+                self.left_clips.extend(left_clip);
+                self.right_clips.extend(right_clip);
+            }
+            Role::Support => {
+                self.neutral_clips.extend(left_clip);
+                self.neutral_clips.extend(right_clip);
+            }
+            Role::Ignored => {}
         }
     }
 
-    fn findings(self, params: &CurationParams) -> Findings {
+    fn findings(mut self, params: &CurationParams) -> Findings {
         let depths = self.coverage.depths();
         let ignored = self.ignored.depths();
         let total: u64 = depths.iter().map(|&d| d as u64).sum();
@@ -223,11 +243,15 @@ impl Evidence {
         let mut clips: Vec<(u32, bool)> = self.left_clips.iter().map(|&p| (p, true)).collect();
         clips.extend(self.right_clips.iter().map(|&p| (p, false)));
         clips.sort_unstable();
+        self.neutral_clips.sort_unstable();
+        let neutral = &self.neutral_clips;
         for site in clips.chunk_by(|a, b| a.0 == b.0) {
             let pos = site[0].0 as usize;
             let left = site.iter().filter(|c| c.1).count();
             let clipping = site.len() as u32;
-            let coverage = (depths[pos] - ignored[pos]) as u32;
+            let n_neutral = neutral.partition_point(|&p| p <= site[0].0)
+                - neutral.partition_point(|&p| p < site[0].0);
+            let coverage = (depths[pos] - ignored[pos]) as u32 - n_neutral as u32;
             if is_wrong_join(coverage, clipping, params)
                 && pos > params.end_dist
                 && self.len - pos > params.end_dist
@@ -371,7 +395,7 @@ fn add_paf_line(
     line: &str,
     contigs: &HashMap<String, usize>,
     evidence: &mut [Evidence],
-    ignore_fragments: bool,
+    fixed_ratio: bool,
 ) -> Option<()> {
     let fields: Vec<&str> = line.trim_end().split('\t').collect();
     let read_len: usize = fields.get(1)?.parse().ok()?;
@@ -382,17 +406,22 @@ fn add_paf_line(
     let cigar = fields.iter().find_map(|f| f.strip_prefix("cg:Z:"))?;
 
     let (mut left, mut right) = (read_start > 0, read_end < read_len);
-    let is_fragment = left && right && 2 * (read_end - read_start) < read_len;
+    let role = if fixed_ratio {
+        Role::Full
+    } else if left && right && 2 * (read_end - read_start) < read_len {
+        Role::Ignored
+    } else {
+        let divergence = fields.iter().find_map(|f| f.strip_prefix("de:f:"))?;
+        if divergence.parse::<f64>().ok()? <= MAX_CLIPPED_DIVERGENCE {
+            Role::Full
+        } else {
+            Role::Support
+        }
+    };
     if *fields.get(4)? == "-" {
         std::mem::swap(&mut left, &mut right);
     }
-    evidence[contig].add_alignment(
-        start,
-        cigar_ops(cigar),
-        left,
-        right,
-        ignore_fragments && is_fragment,
-    );
+    evidence[contig].add_alignment(start, cigar_ops(cigar), left, right, role);
     Some(())
 }
 
@@ -464,7 +493,7 @@ fn find_misassemblies(
             let mut lines = BufReader::with_capacity(1 << 20, stdout);
             let mut line = String::new();
             while lines.read_line(&mut line)? > 0 {
-                add_paf_line(&line, &contigs, &mut evidence, params.clip_ratio.is_none())
+                add_paf_line(&line, &contigs, &mut evidence, params.clip_ratio.is_some())
                     .ok_or_else(|| format!("unexpected output from minimap2: {}", line.trim()))?;
                 line.clear();
             }
@@ -674,7 +703,7 @@ mod tests {
 
     fn aligned(e: &mut Evidence, start: usize, end: usize, left: bool, right: bool) {
         let ops = [Op::Aligned((end - start) as u32)];
-        e.add_alignment(start, ops.into_iter(), left, right, false);
+        e.add_alignment(start, ops.into_iter(), left, right, Role::Full);
     }
 
     #[test]
@@ -738,15 +767,36 @@ mod tests {
         let contigs = HashMap::from([("c".to_string(), 0)]);
         // Twenty reads share 200 bp with a contig that has one read of its own.
         let repeat = "r\t8000\t4000\t4200\t+\tc\t5000\t2000\t2200\t200\t200\t0\tcg:Z:200M";
-        let own = "s\t5000\t0\t5000\t+\tc\t5000\t0\t5000\t5000\t5000\t60\tcg:Z:5000M";
-        for (ignore_fragments, n_sites) in [(true, 0), (false, 2)] {
+        let own = "s\t5000\t0\t5000\t+\tc\t5000\t0\t5000\t5000\t5000\t60\tde:f:0.001\tcg:Z:5000M";
+        for (fixed_ratio, n_sites) in [(false, 0), (true, 2)] {
             let mut evidence = vec![Evidence::new(5000)];
             for line in [repeat; 20].iter().chain([&own]) {
-                add_paf_line(line, &contigs, &mut evidence, ignore_fragments).unwrap();
+                add_paf_line(line, &contigs, &mut evidence, fixed_ratio).unwrap();
             }
             let f = evidence.remove(0).findings(&params());
             assert_eq!(f.clip_sites.len(), n_sites);
             assert_eq!(f.mean_depth, 1.8);
+        }
+    }
+
+    #[test]
+    fn clipped_reads_of_relatives_do_not_count() {
+        let auto = CurationParams {
+            clip_ratio: None,
+            ..params()
+        };
+        let contigs = HashMap::from([("c".to_string(), 0)]);
+        let own = "s\t5000\t0\t5000\t+\tc\t5000\t0\t5000\t5000\t5000\t60\tde:f:0.001\tcg:Z:5000M";
+        for (divergence, n_sites) in [("0.0010", 1), ("0.0500", 0)] {
+            let clipped = format!(
+                "r\t8000\t0\t2000\t+\tc\t5000\t0\t2000\t2000\t2000\t9\tde:f:{divergence}\tcg:Z:2000M"
+            );
+            let mut evidence = vec![Evidence::new(5000)];
+            for line in [&clipped, &clipped, &clipped, own] {
+                add_paf_line(line, &contigs, &mut evidence, false).unwrap();
+            }
+            let f = evidence.remove(0).findings(&auto);
+            assert_eq!(f.clip_sites.len(), n_sites);
         }
     }
 
@@ -764,7 +814,7 @@ mod tests {
     fn deletions_have_no_coverage() {
         let mut e = Evidence::new(5000);
         let ops = [Op::Aligned(2000), Op::Deleted(101), Op::Aligned(2799)];
-        e.add_alignment(0, ops.into_iter(), false, false, false);
+        e.add_alignment(0, ops.into_iter(), false, false, Role::Full);
         // 101 bp deleted and 100 bp never reached: only the first is longer than 100 bp.
         assert_eq!(e.findings(&params()).zero_cov, [(2000, 2101)]);
     }
@@ -826,11 +876,11 @@ mod tests {
         let mut evidence = vec![Evidence::new(5000)];
         // Bases 0-10 of the read are unaligned. On the reverse strand they are on the right.
         let line = "r\t110\t10\t110\t-\tc\t5000\t600\t705\t90\t110\t60\ttp:A:P\tcg:Z:50M5I10D45M\n";
-        assert!(add_paf_line(line, &contigs, &mut evidence, false).is_some());
+        assert!(add_paf_line(line, &contigs, &mut evidence, true).is_some());
         assert_eq!(evidence[0].coverage.blocks, [(600, 650), (660, 705)]);
         assert!(evidence[0].left_clips.is_empty());
         assert_eq!(evidence[0].right_clips, [704]);
-        assert!(add_paf_line("r\t110", &contigs, &mut evidence, false).is_none());
+        assert!(add_paf_line("r\t110", &contigs, &mut evidence, true).is_none());
     }
 
     #[test]

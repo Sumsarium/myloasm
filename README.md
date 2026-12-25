@@ -117,7 +117,9 @@ alignments count too). A contig is cut where at least three alignments are clipp
 goes on, or where at least 90% are clipped, more than 500 bp from its ends. One read is not enough to
 keep a join because a chimeric read supports the wrong join that it made. This adapts to the coverage
 of each contig, so there is nothing to set for a sample type. Alignments of a small part from the
-middle of a read are ignored here, because they pile up on short repeats. Regions longer than 100 bp
+middle of a read are ignored here, because they pile up on short repeats, and clipped reads count only
+if they match the contig at 98% identity or more, because reads of related organisms are clipped too.
+Regions longer than 100 bp
 that no read aligns to are taken out. Contigs without any alignment are kept as they are.
 
 `--curate-clip-ratio 0.9` cuts at a fixed ratio instead and counts every alignment, which gives the
