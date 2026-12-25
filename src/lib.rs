@@ -15,6 +15,7 @@ pub mod seeding;
 pub mod seq_parse;
 pub mod skani_dereplicate;
 pub mod small_genomes;
+pub mod step_timers;
 pub mod twin_graph;
 pub mod types;
 pub mod unitig;

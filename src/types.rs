@@ -1136,6 +1136,14 @@ impl TwinRead {
             .collect()
     }
 
+    /// The SNPmers at the given positions, which must come from `snpmer_positions`.
+    pub fn snpmers_at(&self, positions: &[u32]) -> Vec<(u32, FlagKmer48)> {
+        positions
+            .iter()
+            .map(|&x| (x, self.kmer_from_position_strand(x, self.k as usize)))
+            .collect()
+    }
+
     // Retain only the minimizers at the given INDICES, not positions.
     // Re-encodes using the SAME encoding format (huffman or varint) as the read currently has.
     pub fn retain_mini_indices(&mut self, indices: FxHashSet<usize>) {

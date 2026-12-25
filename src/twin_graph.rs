@@ -1,3 +1,4 @@
+use crate::step_timers::{self, Part};
 use crate::cli::Cli;
 use crate::constants::{
     LONG_OVERLAP_LENGTH, MAX_ALLOWABLE_SNPMER_ERROR_DIVIDER, MAX_ALLOWABLE_SNPMER_ERROR_MISC,
@@ -824,6 +825,7 @@ pub fn get_overlaps_outer_reads_twin(
             .collect::<FxHashMap<_, _>>();
         let inverted_index = get_minimizer_index(outer_twin_reads_batch.iter().map(|(i, r)| (i, *r)), false);
         outer_read_indices.into_par_iter().for_each(|&i| {
+            let _total = step_timers::start(Part::Total);
             let read = &twin_reads[i];
             let mini_anchors = find_exact_matches_with_full_index(&read.minimizers_vec_strand(), &inverted_index);
 
@@ -939,6 +941,7 @@ pub fn get_overlaps_outer_reads_twin(
         });
     }
 
+    step_timers::report("overlaps");
     let contained_reads = contained_reads_again.into_inner().unwrap();
     let mut ol = overlaps.into_inner().unwrap();
     ol.retain(|x| !contained_reads.contains(&x.read_i) && !contained_reads.contains(&x.read_j));
@@ -1511,6 +1514,7 @@ pub fn remove_contained_reads_twin(
         final_outer_reads.len()
     );
 
+    step_timers::report("remove contained reads");
     log::info!(
         "Time elapsed for removing contained reads is: {:?}",
         start.elapsed()
@@ -1641,6 +1645,7 @@ fn parallel_remove_contained<T>(
     T: Write + Send,
 {
     range.into_par_iter().for_each(|i| {
+        let _total = step_timers::start(Part::Total);
         let mut contained = false;
         let read1 = &twin_reads[i];
         if read1.est_id.is_some() && read1.est_id.unwrap() < args.quality_value_cutoff {
@@ -1648,9 +1653,12 @@ fn parallel_remove_contained<T>(
         }
 
         let mut comparison_options = CompareTwinReadOptions::default();
+        let timer = step_timers::start(Part::DecodeRead);
         comparison_options.read1_mininimizers = Some(read1.minimizers_vec_strand());
         comparison_options.read1_snpmers = Some(read1.snpmers_vec_strand());
+        drop(timer);
 
+        let timer = step_timers::start(Part::Lookup);
         let start = std::time::Instant::now();
         let mut index_count_map = FxHashMap::default();
         let mut index_range_map = FxHashMap::default();
@@ -1678,6 +1686,8 @@ fn parallel_remove_contained<T>(
         }
 
         let inverted_indexing_time = start.elapsed();
+        drop(timer);
+        let timer = step_timers::start(Part::GroupHits);
         let start = std::time::Instant::now();
         let mut top_indices = index_count_map.iter().collect::<Vec<_>>();
 
@@ -1712,6 +1722,7 @@ fn parallel_remove_contained<T>(
         });
 
         let sorting_filtering_time = start.elapsed();
+        drop(timer);
         if log::log_enabled!(log::Level::Trace) {
             writeln!(bufwriter_dbg.lock().unwrap(), "CONTAIN: {} NUMBER OF HITS {}. THRESHOLD: {}", &read1.id, top_indices.len(), read1.snpmer_id_threshold.unwrap_or(100.)).unwrap();
         }
