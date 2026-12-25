@@ -104,12 +104,13 @@ pub const DEDUP_SNPMERS: bool = false;
 
 pub const HUFFMAN_SAMPLE_MAX: usize = 500_000;
 
-pub const CLI_HEADINGS: [&str; 5] = [
+pub const CLI_HEADINGS: [&str; 6] = [
     "Technology Presets",
     "Basic Algorithmic Parameters",
     "Miscellaneous Options",
     "Overlap Parameters (advanced)",
     "Graph Parameters (advanced)",
+    "Misassembly Curation",
 ];
 
 #[cfg(test)]
