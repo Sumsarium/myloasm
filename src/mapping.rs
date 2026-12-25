@@ -1,3 +1,4 @@
+use crate::step_timers::{self, Part};
 use crate::cli::Cli;
 use crate::constants::IDENTITY_THRESHOLDS;
 use crate::constants::MAX_ALLOWABLE_SNPMER_ERROR_MISC;
@@ -185,6 +186,7 @@ pub fn find_exact_matches_with_full_index(
     let mut max_mult = 0;
     let mut matches = FxHashMap::default();
 
+    let timer = step_timers::start(Part::Lookup);
     index.for_each_hits(
         seq1,
         |(_, flag_kmer)| flag_kmer.kmer(),
@@ -203,6 +205,8 @@ pub fn find_exact_matches_with_full_index(
             }
         },
     );
+    drop(timer);
+    let _timer = step_timers::start(Part::GroupHits);
 
     matches
         .into_iter()
@@ -959,9 +963,38 @@ pub fn compare_twin_reads(
     options: &CompareTwinReadOptions,
     args: &Cli,
 ) -> Vec<TwinOverlap> {
+    compare_twin_reads_with_positions(
+        seq1,
+        seq2,
+        None,
+        mini_anchors,
+        snpmer_anchors,
+        cached_read1_snpmer_index,
+        i,
+        j,
+        options,
+        args,
+    )
+}
+
+/// `compare_twin_reads` for a `seq2` that many reads are compared with, such as a contig:
+/// `seq2_snpmer_positions` is `seq2.snpmer_positions()`, decoded once instead of for every read.
+pub fn compare_twin_reads_with_positions(
+    seq1: &TwinRead,
+    seq2: &TwinRead,
+    seq2_snpmer_positions: Option<&[u32]>,
+    mini_anchors: Option<&Anchors>,
+    snpmer_anchors: Option<&Anchors>,
+    cached_read1_snpmer_index: Option<&SnpmerIndex>,
+    i: usize,
+    j: usize,
+    options: &CompareTwinReadOptions,
+    args: &Cli,
+) -> Vec<TwinOverlap> {
     let mut mini_chain_infos;
     let time = std::time::Instant::now();
     if let Some(anchors) = mini_anchors {
+        let _timer = step_timers::start(Part::Chain);
         mini_chain_infos = find_optimal_chain(
             &anchors.anchors,
             args.c as i32,
@@ -971,6 +1004,7 @@ pub fn compare_twin_reads(
         );
     } else {
         let anchors;
+        let timer = step_timers::start(Part::MatchMinimizers);
         if let Some(seq1_minimizers) = options.read1_mininimizers.as_ref() {
             anchors = find_exact_matches_indexes(seq1_minimizers, &seq2.minimizers_vec_strand());
         } else {
@@ -979,6 +1013,8 @@ pub fn compare_twin_reads(
                 &seq2.minimizers_vec_strand(),
             );
         }
+        drop(timer);
+        let _timer = step_timers::start(Part::Chain);
         mini_chain_infos = find_optimal_chain(
             &anchors.0,
             args.c as i32,
@@ -1039,8 +1075,8 @@ pub fn compare_twin_reads(
     let temp_vec;
     let mut snpmer_vec = &vec![];
 
-    let temp_vec2;
-    let mut snpmer_vec_2 = &vec![];
+    let temp_positions_2;
+    let mut snpmer_positions_2: &[u32] = &[];
 
     // We have to populate snpmers_vec() which may be large for contigs
     if options.compare_snpmers {
@@ -1051,8 +1087,15 @@ pub fn compare_twin_reads(
             snpmer_vec = &temp_vec;
         }
 
-        temp_vec2 = seq2.snpmers_vec_strand();
-        snpmer_vec_2 = &temp_vec2;
+        let _timer = step_timers::start(Part::DecodeTargetSnpmers);
+        snpmer_positions_2 = match seq2_snpmer_positions {
+            Some(positions) => positions,
+            None => {
+                temp_positions_2 = seq2.snpmer_positions();
+                &temp_positions_2
+            }
+        };
+        debug_assert!(snpmer_positions_2.windows(2).all(|w| w[0] <= w[1]));
     }
 
     let time_snpchain = std::time::Instant::now();
@@ -1084,6 +1127,7 @@ pub fn compare_twin_reads(
             let end2 = l2.max(r2) + k - 1;
 
             let mask = !(3 << (k - 1));
+            let timer = step_timers::start(Part::MatchSnpmers);
 
             let mut splitmers1: Vec<(u32, FlagKmer48)> = vec![];
             let mut ind_redirect1 = vec![];
@@ -1099,24 +1143,27 @@ pub fn compare_twin_reads(
                 }
             }
 
-            let mut splitmers2: Vec<(u32, FlagKmer48)> = vec![];
-            let mut ind_redirect2 = vec![];
-
-            for (i, &(pos, snpmer)) in snpmer_vec_2.iter().enumerate() {
-                if pos as usize >= start2 && pos as usize <= end2 {
-                    ind_redirect2.push(i);
-                    let masked = FlagKmer48::new(
-                        Kmer48::from_u64(snpmer.kmer().to_u64() & mask),
-                        snpmer.strand(),
-                    );
-                    splitmers2.push((pos, masked));
-                }
-            }
+            // Only the SNPmers of seq2 inside the aligned range are needed.
+            let first2 = snpmer_positions_2.partition_point(|&pos| (pos as usize) < start2);
+            let last2 = snpmer_positions_2.partition_point(|&pos| pos as usize <= end2);
+            let snpmers_2 = seq2.snpmers_at(&snpmer_positions_2[first2..last2]);
+            let splitmers2: Vec<(u32, FlagKmer48)> = snpmers_2
+                .iter()
+                .map(|&(pos, snpmer)| {
+                    let masked = Kmer48::from_u64(snpmer.kmer().to_u64() & mask);
+                    (pos, FlagKmer48::new(masked, snpmer.strand()))
+                })
+                .collect();
 
             let split_chain_opt;
-            let mut split_options = options.clone();
-            split_options.min_chain_length = 2;
-            split_options.double_gap = 2_000_000;
+            // Without the k-mers of read 1, which chaining does not use.
+            let split_options = CompareTwinReadOptions {
+                min_chain_length: 2,
+                double_gap: 2_000_000,
+                read1_mininimizers: None,
+                read1_snpmers: None,
+                ..*options
+            };
             if let Some(anchors) = snpmer_anchors {
                 split_chain_opt = find_optimal_chain(
                     &anchors.anchors,
@@ -1135,6 +1182,8 @@ pub fn compare_twin_reads(
                     start1,
                     end1,
                 );
+                drop(timer);
+                let _timer = step_timers::start(Part::ChainSnpmers);
                 let chains = find_optimal_chain(
                     &anchors.0,
                     50,
@@ -1145,6 +1194,8 @@ pub fn compare_twin_reads(
                 split_chain_opt = chains.into_iter().max_by_key(|x| x.score);
             } else {
                 let anchors = find_exact_matches_indexes(&splitmers1, &splitmers2);
+                drop(timer);
+                let _timer = step_timers::start(Part::ChainSnpmers);
                 let chains = find_optimal_chain(
                     &anchors.0,
                     50,
@@ -1160,12 +1211,12 @@ pub fn compare_twin_reads(
             if let Some(split_chain) = split_chain_opt.as_ref() {
                 if split_chain.reverse == mini_chain_info.reverse || split_chain.chain.len() == 1 {
                     let snpmer_kmers_seq1 = &snpmer_vec;
-                    let snpmer_kmers_seq2 = &snpmer_vec_2;
+                    let snpmer_kmers_seq2 = &snpmers_2;
                     for anchor in split_chain.chain.iter() {
                         let i = anchor.i;
                         let i = ind_redirect1[i.unwrap() as usize];
                         let j = anchor.j;
-                        let j = ind_redirect2[j.unwrap() as usize];
+                        let j = j.unwrap() as usize;
 
                         //if seq1.snpmer_kmers[i as usize] == seq2.snpmer_kmers[j as usize] {
                         if snpmer_kmers_seq1[i as usize].1.kmer()
@@ -1207,7 +1258,7 @@ pub fn compare_twin_reads(
                         let i = anchor.i;
                         let i = ind_redirect1[i.unwrap() as usize];
                         let j = anchor.j;
-                        let j = ind_redirect2[j.unwrap() as usize];
+                        let j = first2 + j.unwrap() as usize;
                         if snpmer_kmers_seq1[i as usize] != snpmer_kmers_seq2[j as usize] {
                             positions_read1_snpmer_diff.push(snpmer_positions_seq1[i as usize]);
                             positions_read2_snpmer_diff.push(snpmer_positions_seq2[j as usize]);
@@ -1438,7 +1489,9 @@ pub fn map_reads_to_outer_reads_efficient(
             let mut tr_options = CompareTwinReadOptions::default();
             tr_options.double_gap = 1500;
             tr_options.force_query_nonoverlap = true;
+            let timer = step_timers::start(Part::DecodeRead);
             tr_options.read1_snpmers = Some(read.snpmers_vec_strand());
+            drop(timer);
 
             if rid % 100 == 0 && debug == true {
                 tr_options.debug = true;
@@ -1447,8 +1500,11 @@ pub fn map_reads_to_outer_reads_efficient(
 
             //log::debug!("Processing read {} with id {}...", rid, read.id);
 
+            let _total = step_timers::start(Part::Total);
             let start_index_time = std::time::Instant::now();
+            let timer = step_timers::start(Part::DecodeRead);
             let mini = read.minimizers_vec_strand();
+            drop(timer);
             let mini_anchors =
                 find_exact_matches_with_full_index(&mini, &mini_index);
             let elapsed_index_time = start_index_time.elapsed();
@@ -1562,6 +1618,7 @@ pub fn map_reads_to_outer_reads_efficient(
             batch_index + 1,
             outer_read_chunks.len()
         );
+        step_timers::report("map to outer reads");
 
         let mapping_local_boundaries_map = mapping_local_boundaries_map.into_inner().unwrap();
 
@@ -1715,8 +1772,12 @@ pub fn map_reads_to_outer_reads(
             tr_options.double_gap = 1500;
             //tr_options.force_one_to_one_alignments = true;
             tr_options.force_query_nonoverlap = true;
+            let timer = step_timers::start(Part::DecodeRead);
             tr_options.read1_snpmers = Some(read.snpmers_vec_strand());
+            drop(timer);
+            let timer = step_timers::start(Part::DecodeRead);
             let mini = read.minimizers_vec_strand();
+            drop(timer);
             let mini_anchors =
                 find_exact_matches_with_full_index(&mini, &mini_index);
             drop(mini);
@@ -2127,6 +2188,11 @@ pub fn map_reads_to_unitigs(
         mean_length
     );
 
+    let unitig_snpmer_positions: FxHashMap<usize, Vec<u32>> = tr_unitigs
+        .par_iter()
+        .map(|(id, tr)| (*id, tr.snpmer_positions()))
+        .collect();
+
     let circular_unitigs = unitig_graph
         .nodes
         .iter()
@@ -2157,15 +2223,20 @@ pub fn map_reads_to_unitigs(
         );
 
         twin_reads.par_iter().enumerate().for_each(|(rid, read)| {
+        let _total = step_timers::start(Part::Total);
         let mut tr_options = CompareTwinReadOptions::default();
         tr_options.retain_chain = true;
+        let timer = step_timers::start(Part::DecodeRead);
         tr_options.read1_snpmers = Some(read.snpmers_vec_strand());
+        drop(timer);
         tr_options.secondary_threshold = Some(0.15);
 
         // This should've been added in v0.3; adding in v0.4 TESTING
         tr_options.maximal_only = true;
 
+        let timer = step_timers::start(Part::DecodeRead);
         let mini = read.minimizers_vec_strand();
+        drop(timer);
         let mini_anchors = find_exact_matches_with_full_index(&mini, &mini_index);
         let mut unitig_hits = vec![];
 
@@ -2192,9 +2263,10 @@ pub fn map_reads_to_unitigs(
             //     dbg!(&anchors.anchors);
             // }
 
-            for twinol in compare_twin_reads(
+            for twinol in compare_twin_reads_with_positions(
                 read,
                 &tr_chunk[&(*contig_id as usize)],
+                Some(&unitig_snpmer_positions[&(*contig_id as usize)]),
                 Some(anchors),
                 None,
                 None,
@@ -2426,6 +2498,7 @@ pub fn map_reads_to_unitigs(
                 break;
             }
 
+            let _timer = step_timers::start(Part::Align);
             let alignment_result = alignment::get_full_alignment(
                 &twin_reads[hit.i1].dna_seq,
                 &tr_chunk[&hit.i2].dna_seq,
@@ -2475,6 +2548,7 @@ pub fn map_reads_to_unitigs(
         }
         });
     } // end chunk loop
+    step_timers::report("map to contigs");
 
     let mut number_of_alignments = 0;
     let mut cigar_string_lengths = vec![];

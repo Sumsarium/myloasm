@@ -50,6 +50,8 @@ neon = ["block-aligner/simd_neon"]
 sse = ["block-aligner/simd_sse2"]
 # Experimental GPU polishing via NVIDIA GenomeWorks cudapoa (see gpu/build_shim.sh).
 gpu = []
+# Log how the time of the mapping steps is divided (for development).
+step-timers = []
 
 [target.'cfg(target_arch = "aarch64")'.features]
 default = ["neon"]
