@@ -16,6 +16,9 @@ assemblies were byte-identical to v. 0.7.1 on every dataset where both versions 
 - **Read mapping and overlaps:** the minimizer index is now a set of flat sorted arrays instead of
   a hash map, which takes much less memory and is built in parallel. The index for finding contained
   reads is also compact and built in parallel.
+- **Mapping reads back to contigs:** the variant k-mers (SNPmers) of a contig are no longer unpacked
+  again for every read that matches it. On the 71.2 Gbp soil dataset below, this step went from
+  110 to 17 min.
 - **Graph cleaning:** unitigs that did not change are no longer rebuilt in every cleaning round, and
   most of the remaining work runs in parallel. So does the search for small circular contigs.
 - **Polishing:** contigs are polished concurrently.
@@ -41,11 +44,11 @@ full dataset, and the smaller ones are random samples of it)
 | Dataset | Version | Time | Peak RAM |
 |---|---|---|---|
 | 7.1 Gbp soil | Myloasm v. 0.7.1 | 48.9 min | 42.7 GB |
-| 7.1 Gbp soil | Myloasm rwo | **14.9 min** | **12.9 GB** |
+| 7.1 Gbp soil | Myloasm rwo | **14.7 min** | **12.9 GB** |
 | 21.4 Gbp soil | Myloasm v. 0.7.1 | stopped after 27 min | out of memory (over 120 GB) |
-| 21.4 Gbp soil | Myloasm rwo | **74.9 min** | **34.2 GB** |
+| 21.4 Gbp soil | Myloasm rwo | **70.7 min** | **34.2 GB** |
 | 71.2 Gbp soil | Myloasm v. 0.7.1 | not run | not run (already out of memory at 21.4 Gbp) |
-| 71.2 Gbp soil | Myloasm rwo | **8 h 31 min** | **76.7 GB** |
+| 71.2 Gbp soil | Myloasm rwo | **6 h 33 min** | **76.6 GB** |
 
 Assemblies from Myloasm rwo (primary contigs; completeness and contamination not checked):
 
@@ -54,6 +57,10 @@ Assemblies from Myloasm rwo (primary contigs; completeness and contamination not
 | 7.1 Gbp soil | 26,984 | 0.73 Gbp | 30.0 kb | 4 | 0 |
 | 21.4 Gbp soil | 81,485 | 2.47 Gbp | 34.8 kb | 77 | 5 |
 | 71.2 Gbp soil | 236,403 | 7.94 Gbp | 40.4 kb | 379 | 51 |
+| 71.2 Gbp soil, curated | 238,448 | 7.94 Gbp | 40.3 kb | 370 | 50 |
+
+The 71.2 Gbp run also used `--curate`, which took another 1 h 44 min and up to 54 GB of RAM (not
+included in the time above). It changed 2,587 of the 236,403 contigs.
 
 ![Peak RAM on the soil datasets](docs/benchmarks/soil_peak_ram.png)
 
@@ -63,7 +70,7 @@ Assemblies from Myloasm rwo (primary contigs; completeness and contamination not
 
 | Coverage | Read sets | Total time, v. 0.7.1 | Total time, rwo | Median peak RAM, v. 0.7.1 | Median peak RAM, rwo |
 |---|---|---|---|---|---|
-| 200x | 35 | 58.7 min | **31.5 min** | 2.8 GB | **2.4 GB** |
+| 200x | 35 | 58.7 min | **30.9 min** | 2.8 GB | **2.4 GB** |
 | 50x | 6 | 2.5 min | **1.6 min** | 2.3 GB | **0.6 GB** |
 | 30x | 6 | 1.6 min | **1.0 min** | 2.3 GB | **0.5 GB** |
 
