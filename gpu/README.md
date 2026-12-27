@@ -62,3 +62,15 @@ so they don't spin on CPU cores while waiting.
 | 224 Mbp, 22 genomes: total / polishing | 47.9 s / 14.8 s | 40.0 s / 6.8 s |
 | 185 Mbp, 160 replicons: total / polishing | 37.5 s / 15.2 s | 29.2 s / 6.8 s |
 | peak RSS (second dataset) | 2.39 GB | 2.87 GB |
+
+A later benchmark on 47 simulated Nanopore read sets, each from a single bacterial genome (30x to
+200x coverage), showed a smaller gain: `--gpu-polish` was a median of 4% faster in total than CPU
+polishing. Quality was effectively the same (453 vs 447 small errors over all 47 assemblies).
+
+| Coverage | Mean peak RSS, CPU | Mean peak RSS, `--gpu-polish` |
+|---|---|---|
+| 200x | 2.57 GB | 4.02 GB |
+| 50x | 0.59 GB | 1.91 GB |
+| 30x | 0.46 GB | 1.58 GB |
+
+Neither benchmark has been repeated since the latest k-mer counting, index and graph changes.
