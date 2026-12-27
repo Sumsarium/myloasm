@@ -31,6 +31,49 @@ v. 0.7.1 on every dataset where both versions finished.
 - **Easy install:** `conda/install.sh` builds everything in a conda environment; see
   [Building from source with conda](#building-from-source-with-conda).
 
+### Benchmarks
+
+All runs used the CPU with 12 threads, one run at a time, on a computer with 130 GB RAM. Memory was
+capped at 120 GB.
+
+**PacBio HiFi soil metagenome** (`--hifi`; one run each; 71.2 Gbp is the
+full dataset, and the smaller ones are random samples of it)
+
+| Dataset | Version | Time | Peak RAM |
+|---|---|---|---|
+| 7.1 Gbp soil | Myloasm v. 0.7.1 | 48.9 min | 42.7 GB |
+| 7.1 Gbp soil | Myloasm rwo | **14.7 min** | **12.9 GB** |
+| 21.4 Gbp soil | Myloasm v. 0.7.1 | stopped after 27 min | out of memory (over 120 GB) |
+| 21.4 Gbp soil | Myloasm rwo | **70.7 min** | **34.2 GB** |
+| 71.2 Gbp soil | Myloasm v. 0.7.1 | not run | not run (already out of memory at 21.4 Gbp) |
+| 71.2 Gbp soil | Myloasm rwo | **6 h 33 min** | **76.6 GB** |
+
+Assemblies from Myloasm rwo (primary contigs; completeness and contamination not checked):
+
+| Dataset | Contigs | Total length | N50 | Contigs of 1 Mbp or more | Circular contigs of 1 Mbp or more |
+|---|---|---|---|---|---|
+| 7.1 Gbp soil | 26,984 | 0.73 Gbp | 30.0 kb | 4 | 0 |
+| 21.4 Gbp soil | 81,485 | 2.47 Gbp | 34.8 kb | 77 | 5 |
+| 71.2 Gbp soil | 236,403 | 7.94 Gbp | 40.4 kb | 379 | 51 |
+| 71.2 Gbp soil, curated | 238,448 | 7.94 Gbp | 40.3 kb | 370 | 50 |
+
+The 71.2 Gbp run also used `--curate`, which took another 1 h 44 min and up to 54 GB of RAM (not
+included in the time above). It changed 2,587 of the 236,403 contigs.
+
+![Peak RAM on the soil datasets](docs/benchmarks/soil_peak_ram.png)
+
+![Time per step on the soil datasets](docs/benchmarks/soil_time_per_step.png)
+
+**Simulated Nanopore reads** (47 read sets from 10 bacterial genomes)
+
+| Coverage | Read sets | Total time, v. 0.7.1 | Total time, rwo | Median peak RAM, v. 0.7.1 | Median peak RAM, rwo |
+|---|---|---|---|---|---|
+| 200x | 35 | 58.7 min | **30.9 min** | 2.8 GB | **2.4 GB** |
+| 50x | 6 | 2.5 min | **1.6 min** | 2.3 GB | **0.6 GB** |
+| 30x | 6 | 1.6 min | **1.0 min** | 2.3 GB | **0.5 GB** |
+
+Times for v. 0.7.1 are medians of three runs, and those for rwo are single runs.
+
 ### Curating misassemblies
 
 This needs [minimap2](https://github.com/lh3/minimap2), for example from
@@ -92,49 +135,6 @@ The criteria come from anvi'o's `anvi-script-find-misassemblies`
 ([Trigodet et al., Nature Biotechnology 2026](https://doi.org/10.1038/s41587-025-02971-8)) and its Rust
 port [rust-anvio-mis](https://github.com/bluenote-1577/rust-anvio-mis). The implementation here is
 independent. Please cite Trigodet et al. if you use it.
-
-### Benchmarks
-
-All runs used the CPU with 12 threads, one run at a time, on a computer with 130 GB RAM. Memory was
-capped at 120 GB.
-
-**PacBio HiFi soil metagenome** (`--hifi`; one run each; 71.2 Gbp is the
-full dataset, and the smaller ones are random samples of it)
-
-| Dataset | Version | Time | Peak RAM |
-|---|---|---|---|
-| 7.1 Gbp soil | Myloasm v. 0.7.1 | 48.9 min | 42.7 GB |
-| 7.1 Gbp soil | Myloasm rwo | **14.7 min** | **12.9 GB** |
-| 21.4 Gbp soil | Myloasm v. 0.7.1 | stopped after 27 min | out of memory (over 120 GB) |
-| 21.4 Gbp soil | Myloasm rwo | **70.7 min** | **34.2 GB** |
-| 71.2 Gbp soil | Myloasm v. 0.7.1 | not run | not run (already out of memory at 21.4 Gbp) |
-| 71.2 Gbp soil | Myloasm rwo | **6 h 33 min** | **76.6 GB** |
-
-Assemblies from Myloasm rwo (primary contigs; completeness and contamination not checked):
-
-| Dataset | Contigs | Total length | N50 | Contigs of 1 Mbp or more | Circular contigs of 1 Mbp or more |
-|---|---|---|---|---|---|
-| 7.1 Gbp soil | 26,984 | 0.73 Gbp | 30.0 kb | 4 | 0 |
-| 21.4 Gbp soil | 81,485 | 2.47 Gbp | 34.8 kb | 77 | 5 |
-| 71.2 Gbp soil | 236,403 | 7.94 Gbp | 40.4 kb | 379 | 51 |
-| 71.2 Gbp soil, curated | 238,448 | 7.94 Gbp | 40.3 kb | 370 | 50 |
-
-The 71.2 Gbp run also used `--curate`, which took another 1 h 44 min and up to 54 GB of RAM (not
-included in the time above). It changed 2,587 of the 236,403 contigs.
-
-![Peak RAM on the soil datasets](docs/benchmarks/soil_peak_ram.png)
-
-![Time per step on the soil datasets](docs/benchmarks/soil_time_per_step.png)
-
-**Simulated Nanopore reads** (47 read sets from 10 bacterial genomes)
-
-| Coverage | Read sets | Total time, v. 0.7.1 | Total time, rwo | Median peak RAM, v. 0.7.1 | Median peak RAM, rwo |
-|---|---|---|---|---|---|
-| 200x | 35 | 58.7 min | **30.9 min** | 2.8 GB | **2.4 GB** |
-| 50x | 6 | 2.5 min | **1.6 min** | 2.3 GB | **0.6 GB** |
-| 30x | 6 | 1.6 min | **1.0 min** | 2.3 GB | **0.5 GB** |
-
-Times for v. 0.7.1 are medians of three runs, and those for rwo are single runs.
 
 >[!IMPORTANT]
 > Documentation is hosted at https://myloasm-docs.github.io/.
