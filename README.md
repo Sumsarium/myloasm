@@ -3,9 +3,9 @@
 ## About this fork
 
 This is a fork of [bluenote-1577/myloasm](https://github.com/bluenote-1577/myloasm) focused on
-speed and memory use, with optional GPU polishing. It is called **Myloasm rwo** below, and is based
-on Myloasm v. 0.7.1. The algorithm and defaults are unchanged: without `--gpu-polish`, the primary
-assemblies were byte-identical to v. 0.7.1 on every dataset where both versions finished.
+speed and memory use. It is called **Myloasm rwo** below, and is based on Myloasm v. 0.7.1. The
+algorithm and defaults are unchanged: on the CPU, the primary assemblies were byte-identical to
+v. 0.7.1 on every dataset where both versions finished.
 
 ### What we changed
 
@@ -24,14 +24,10 @@ assemblies were byte-identical to v. 0.7.1 on every dataset where both versions 
 - **Polishing:** contigs are polished concurrently.
 - **Smaller fixes:** bounded read queues, and a corrected bloom filter size for runs with many input
   files.
-- **Optional GPU polishing:** `--gpu-polish` runs most of the polishing on an NVIDIA GPU with
-  GenomeWorks cudapoa. Its consensus differs slightly from the CPU's (k-mer QV 30.46 vs 30.49 and
-  36.57 vs 36.68 on two test sets). It has not been re-tested since the latest k-mer counting,
-  index and graph changes. See [gpu/README.md](gpu/README.md).
 - **Optional misassembly curation:** `--curate` maps the reads back to the finished assembly and cuts
   contigs that the reads contradict; see [Curating misassemblies](#curating-misassemblies).
-- **Easy install:** `conda/install.sh` (add `--gpu` for GPU) builds everything in a conda
-  environment; see [Building from source with conda](#building-from-source-with-conda).
+- **Easy install:** `conda/install.sh` builds everything in a conda environment; see
+  [Building from source with conda](#building-from-source-with-conda).
 
 ### Benchmarks
 
@@ -100,14 +96,15 @@ installs `myloasm` into it:
 
 ```sh
 git clone --recursive https://github.com/Sumsarium/myloasm && cd myloasm
-conda/install.sh            # CPU build, environment "myloasm"
-conda/install.sh --gpu      # adds --gpu-polish (NVIDIA GPU), environment "myloasm-gpu"
-conda activate myloasm      # or myloasm-gpu
+conda/install.sh
+conda activate myloasm
 ```
 
-The GPU build also fetches and compiles NVIDIA GenomeWorks' cudapoa inside the environment;
-it needs an NVIDIA driver for CUDA 12.6 or newer. See [gpu/README.md](gpu/README.md).
-The environments are described in [conda/](conda/) if you prefer to set them up by hand.
+The environment is described in [conda/](conda/) if you prefer to set it up by hand.
+
+Polishing on an NVIDIA GPU is optional and experimental, and the expected gain is small (a median of
+4% less run time on the simulated Nanopore reads, with more memory, measured before the latest
+changes); see [gpu/README.md](gpu/README.md).
 
 ### Curating misassemblies
 
