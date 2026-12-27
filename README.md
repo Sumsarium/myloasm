@@ -3,12 +3,16 @@
 ## About this fork
 
 This is a fork of [bluenote-1577/myloasm](https://github.com/bluenote-1577/myloasm) focused on
-speed and memory use, with optional GPU polishing. It is called **Myloasm rwo** below, and is based
-on Myloasm v. 0.7.1. The algorithm and defaults are unchanged: without `--gpu-polish`, the primary
-assemblies were byte-identical to v. 0.7.1 on every dataset where both versions finished.
+speed and memory use. It also adds an optional step, `--curate`, that finds and cuts misassembled
+contigs. The fork is called **Myloasm rwo** below, and is based on Myloasm v. 0.7.1. The assembly
+algorithm and defaults are unchanged: on the CPU, the primary assemblies were byte-identical to
+v. 0.7.1 on every dataset where both versions finished.
 
 ### What we changed
 
+- **New: misassembly curation.** `--curate` maps the reads back to the finished assembly and cuts
+  contigs that the reads contradict. By default it decides where to cut from the coverage at each
+  position, so there is no threshold to tune; see [Curating misassemblies](#curating-misassemblies).
 - **K-mer counting:** a compact count table, and a filter that skips k-mers that can't pass the
   count thresholds. Large inputs are counted in several groups, one after another, to save memory.
   The number of groups is chosen automatically (one per 25 Gbp) or set with `--kmer-groups`. The
@@ -24,14 +28,8 @@ assemblies were byte-identical to v. 0.7.1 on every dataset where both versions 
 - **Polishing:** contigs are polished concurrently.
 - **Smaller fixes:** bounded read queues, and a corrected bloom filter size for runs with many input
   files.
-- **Optional GPU polishing:** `--gpu-polish` runs most of the polishing on an NVIDIA GPU with
-  GenomeWorks cudapoa. Its consensus differs slightly from the CPU's (k-mer QV 30.46 vs 30.49 and
-  36.57 vs 36.68 on two test sets). It has not been re-tested since the latest k-mer counting,
-  index and graph changes. See [gpu/README.md](gpu/README.md).
-- **Optional misassembly curation:** `--curate` maps the reads back to the finished assembly and cuts
-  contigs that the reads contradict; see [Curating misassemblies](#curating-misassemblies).
-- **Easy install:** `conda/install.sh` (add `--gpu` for GPU) builds everything in a conda
-  environment; see [Building from source with conda](#building-from-source-with-conda).
+- **Easy install:** `conda/install.sh` builds everything in a conda environment; see
+  [Building from source with conda](#building-from-source-with-conda).
 
 ### Benchmarks
 
@@ -76,6 +74,68 @@ included in the time above). It changed 2,587 of the 236,403 contigs.
 
 Times for v. 0.7.1 are medians of three runs, and those for rwo are single runs.
 
+### Curating misassemblies
+
+This needs [minimap2](https://github.com/lh3/minimap2), for example from
+`conda install -c conda-forge -c bioconda minimap2`.
+
+```sh
+myloasm reads.fq.gz -o out -t 20 --curate                       # assemble, then curate
+myloasm reads.fq.gz -o out -t 20 --curate-assembly contigs.fa   # curate an existing assembly
+```
+
+All reads are mapped to the contigs with `minimap2 -c -x lr:hq -p 0.8`. Secondary and supplementary
+alignments count too. Regions longer than 100 bp that no read aligns to are taken out. Contigs without
+any alignment are kept as they are.
+
+**Automatic mode (default).** `--curate` chooses the cut limit from the coverage at each position, so
+there is nothing to set for a sample type. A contig is cut at a position more than 500 bp from its
+ends if at least three alignments are clipped there, and either:
+
+- at most one alignment continues across it, or
+- at least 90% of the alignments are clipped.
+
+One read is not enough to keep a join, because a chimeric read supports the wrong join that it made.
+Two kinds of alignment are not used as evidence for a cut:
+
+- Alignments of a small part (less than half) from the middle of a read, because they pile up on short
+  repeats.
+- Clipped reads that match the contig at less than 98% identity, because reads of related organisms
+  are clipped too.
+
+**Fixed ratio.** `--curate-clip-ratio 0.9` cuts where at least 90% of the alignments are clipped and
+counts every alignment, which gives the same result as `rust-anvio-mis`. The other thresholds can be
+changed with the `--curate-*` options in both modes.
+
+How the two modes compared:
+
+| Dataset | Automatic | Fixed ratio 0.9 |
+|---|---|---|
+| 7 simulated assemblies with wrong joins\* | 88 correct cuts, 0 wrong | 20 correct cuts, 0 wrong |
+| 71.2 Gbp soil, 236,403 contigs | 2,587 contigs changed | 4,884 contigs changed |
+
+\* Made with myloasm's chimera filter turned off, and tested before the 98% identity limit was added.
+
+The soil dataset has no reference genomes, so not every cut there could be checked: about 37% of the places
+that the automatic mode cut could not be judged either way.
+
+| Output | Content |
+|---|---|
+| `assembly_primary_curated.fa` | Curated contigs. Pieces of a cut contig have their source coordinates in the name, such as `u7ctg_1-5000_len-5000_...` |
+| `curation/contig_info.tsv` | Length, depth, circularity, source and status of every contig and piece |
+| `curation/clipping.tsv`, `curation/zero_coverage.tsv` | Evidence for each change, in the format of `rust-anvio-mis` |
+| `curation/removed_sequences.fa` | Regions without coverage, and pieces shorter than 1000 bp |
+
+`assembly_primary.fa` itself is not changed.
+
+Joins inside repeats longer than the reads are not found, because reads from the other copies align
+across them.
+
+The criteria come from anvi'o's `anvi-script-find-misassemblies`
+([Trigodet et al., Nature Biotechnology 2026](https://doi.org/10.1038/s41587-025-02971-8)) and its Rust
+port [rust-anvio-mis](https://github.com/bluenote-1577/rust-anvio-mis). The implementation here is
+independent. Please cite Trigodet et al. if you use it.
+
 >[!IMPORTANT]
 > Documentation is hosted at https://myloasm-docs.github.io/.
 >
@@ -100,54 +160,15 @@ installs `myloasm` into it:
 
 ```sh
 git clone --recursive https://github.com/Sumsarium/myloasm && cd myloasm
-conda/install.sh            # CPU build, environment "myloasm"
-conda/install.sh --gpu      # adds --gpu-polish (NVIDIA GPU), environment "myloasm-gpu"
-conda activate myloasm      # or myloasm-gpu
+conda/install.sh
+conda activate myloasm
 ```
 
-The GPU build also fetches and compiles NVIDIA GenomeWorks' cudapoa inside the environment;
-it needs an NVIDIA driver for CUDA 12.6 or newer. See [gpu/README.md](gpu/README.md).
-The environments are described in [conda/](conda/) if you prefer to set them up by hand.
+The environment is described in [conda/](conda/) if you prefer to set it up by hand.
 
-### Curating misassemblies
-
-This needs [minimap2](https://github.com/lh3/minimap2), for example from
-`conda install -c conda-forge -c bioconda minimap2`.
-
-```sh
-myloasm reads.fq.gz -o out -t 20 --curate                       # assemble, then curate
-myloasm reads.fq.gz -o out -t 20 --curate-assembly contigs.fa   # curate an existing assembly
-```
-
-All reads are mapped to the contigs (`minimap2 -c -x lr:hq -p 0.8`; secondary and supplementary
-alignments count too). A contig is cut where at least three alignments are clipped and at most one
-goes on, or where at least 90% are clipped, more than 500 bp from its ends. One read is not enough to
-keep a join because a chimeric read supports the wrong join that it made. This adapts to the coverage
-of each contig, so there is nothing to set for a sample type. Alignments of a small part from the
-middle of a read are ignored here, because they pile up on short repeats, and clipped reads count only
-if they match the contig at 98% identity or more, because reads of related organisms are clipped too.
-Regions longer than 100 bp
-that no read aligns to are taken out. Contigs without any alignment are kept as they are.
-
-`--curate-clip-ratio 0.9` cuts at a fixed ratio instead and counts every alignment, which gives the
-same result as `rust-anvio-mis`. The other thresholds can be changed with the `--curate-*` options.
-
-| Output | Content |
-|---|---|
-| `assembly_primary_curated.fa` | Curated contigs. Pieces of a cut contig have their source coordinates in the name, such as `u7ctg_1-5000_len-5000_...` |
-| `curation/contig_info.tsv` | Length, depth, circularity, source and status of every contig and piece |
-| `curation/clipping.tsv`, `curation/zero_coverage.tsv` | Evidence for each change, in the format of `rust-anvio-mis` |
-| `curation/removed_sequences.fa` | Regions without coverage, and pieces shorter than 1000 bp |
-
-`assembly_primary.fa` itself is not changed.
-
-Joins inside repeats longer than the reads are not found, because reads from the other copies align
-across them.
-
-The criteria come from anvi'o's `anvi-script-find-misassemblies`
-([Trigodet et al., Nature Biotechnology 2026](https://doi.org/10.1038/s41587-025-02971-8)) and its Rust
-port [rust-anvio-mis](https://github.com/bluenote-1577/rust-anvio-mis). The implementation here is
-independent. Please cite Trigodet et al. if you use it.
+Polishing on an NVIDIA GPU is optional and experimental, and the expected gain is small (a median of
+4% less run time on the simulated Nanopore reads, with more memory, measured before the latest
+changes); see [gpu/README.md](gpu/README.md).
 
 ### Citation
 
